@@ -89,7 +89,12 @@ final class AppleTextModel: LocalTextModel, @unchecked Sendable {
             return prepared?.session
         } ?? LanguageModelSession(model: model, instructions: instruction)
         // Deckel gegen Endlosschleifen; auch eine deutlich längere Fassung passt noch hinein.
-        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: limit ?? min(2_000, 300 + text.utf8.count))
+        let most = limit ?? min(2_000, 300 + text.utf8.count)
+        #if compiler(>=6.4)
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: most)
+        #else  // Xcode 26 kennt nur den alten Namen.
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: most)
+        #endif
         return try await session.respond(to: text, options: options).content
     }
 }
