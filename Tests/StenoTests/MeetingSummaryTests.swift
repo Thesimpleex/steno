@@ -1,3 +1,4 @@
+import NaturalLanguage
 import XCTest
 @testable import Steno
 
@@ -252,7 +253,7 @@ final class MeetingSummaryTests: XCTestCase {
         return SummaryEvidence(lines, language: "de", prompt: german).prove(.init(kind: kind, line: 1, text: text)) != nil
     }
 
-    func testNegationsNamesAndUnitsMustMatch() {
+    func testNegationsAndUnitsMustMatch() {
         XCTAssertTrue(proven(.keyPoint, "Die Miete wird erhöht.", in: "Die Miete wird zum Sommer erhöht."))
         XCTAssertFalse(proven(.keyPoint, "Die Miete wird nicht erhöht.", in: "Die Miete wird zum Sommer erhöht."))
         XCTAssertFalse(proven(.keyPoint, "Die Miete wird erhöht.", in: "Die Miete wird nicht erhöht."))
@@ -261,6 +262,16 @@ final class MeetingSummaryTests: XCTestCase {
         XCTAssertTrue(proven(.keyPoint, "Der Umsatz liegt bei 2 Millionen Euro.", in: "Der Umsatz liegt bei 2 Millionen Euro."))
         XCTAssertFalse(proven(.keyPoint, "Der Umsatz liegt bei 2 Milliarden Euro.", in: "Der Umsatz liegt bei 2 Millionen Euro."))
         XCTAssertFalse(proven(.keyPoint, "Der Umsatz steigt um 6 Euro.", in: "Der Umsatz steigt um 6 Prozent."))
+    }
+
+    /// Namen erkennt das System nur, wenn seine Sprachdaten auf dem Mac liegen; auf dem Testrechner von GitHub fehlen sie.
+    func testNamesMustMatch() throws {
+        let text = "Frau Weber schickt das Angebot an den Kunden."
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = text
+        tagger.setLanguage(.german, range: text.startIndex..<text.endIndex)
+        let tag = text.range(of: "Weber").flatMap { tagger.tag(at: $0.lowerBound, unit: .word, scheme: .nameType).0 }
+        try XCTSkipUnless(tag == .personalName, "Die Sprachdaten für Namen fehlen auf diesem Mac.")
         XCTAssertFalse(proven(.decision, "Frau Weber schickt das Angebot an den Kunden.", in: "Das Angebot an den Kunden schickt Frau Schulz."))
     }
 

@@ -21,8 +21,10 @@ final class GlassTests: XCTestCase {
     }
 
     func testSettingTurnsMaterialOff() {
-        withSetting(true) { XCTAssertTrue(hasMaterial(Desk())) }
-        withSetting(false) { XCTAssertFalse(hasMaterial(Desk())) }
+        // Die Bedienungshilfen des Macs, auf dem der Test läuft, sollen hier nicht mitreden.
+        let desk = Desk().environment(\._accessibilityReduceTransparency, false).environment(\._colorSchemeContrast, .standard)
+        withSetting(true) { XCTAssertTrue(hasMaterial(desk)) }
+        withSetting(false) { XCTAssertFalse(hasMaterial(desk)) }
     }
 
     func testAccessibilityTurnsMaterialOff() {
