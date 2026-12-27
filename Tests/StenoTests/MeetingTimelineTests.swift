@@ -6,7 +6,7 @@ final class MeetingTimelineTests: XCTestCase {
     /// Eine von Hand bearbeitete meeting.json kann unsinnige Zeiten enthalten; die Zeitleiste zeigt sie trotzdem an.
     func testDamagedOffsetsDoNotCrash() {
         let entries = [MeetingEntry(offset: -3, kind: .note("Davor")), MeetingEntry(offset: 1e300, kind: .mark)]
-        let timeline = NSHostingView(rootView: MeetingTimeline(entries: entries, othersLabel: "Andere", folder: nil))
+        let timeline = NSHostingView(rootView: MeetingTimeline(entries: entries, info: MeetingInfo(title: "", startedAt: .now, sources: []), folder: nil))
         XCTAssertGreaterThan(timeline.fittingSize.height, 0)
     }
 

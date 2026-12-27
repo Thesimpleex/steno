@@ -4,7 +4,7 @@
 Steno is free and open source (MIT License).\
 \
 \
-Steno bundles or downloads the following components. All are licensed under the MIT License.\
+Steno bundles, downloads or builds on the following components. Whisper, whisper.cpp, ggml and Silero VAD are licensed under the MIT License, the Parakeet model under CC BY 4.0, the model that tells voices apart under OpenMDW-1.1, and the code around it follows work under the Apache License 2.0. The full texts are in THIRD_PARTY_NOTICES.md inside the app.\
 \
 \b whisper.cpp and ggml\b0\
 Bundled as whisper.framework (release b5130). https://github.com/ggml-org/whisper.cpp\
@@ -41,4 +41,19 @@ The above copyright notice and this permission notice shall be included in all c
 \
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\
 \
+\b NVIDIA Parakeet TDT 0.6b v3\b0\
+Downloaded on first use, unchanged, from https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml (conversion to Core ML by FluidInference).\
+Original model by NVIDIA: https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3\
+\
+Licensed under the Creative Commons Attribution 4.0 International License (CC BY 4.0): https://creativecommons.org/licenses/by/4.0/\
+The model is provided as is, without warranties of any kind.\
+\
+\b Nemotron 3 Diarization\b0\
+Downloaded only if you switch on telling people apart, from https://huggingface.co/FluidInference/nemotron-3-diarization-coreml (conversion to Core ML by Fluid Inference).\
+Original model by NVIDIA: https://huggingface.co/nvidia/Nemotron-3-Diarization\
+\
+Licensed under the OpenMDW License Agreement, version 1.1 (OpenMDW-1.1).\
+\
+\b NVIDIA NeMo and FluidAudio\b0\
+The code that runs this model follows their work. Both are licensed under the Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0\
 }

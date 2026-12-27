@@ -18,6 +18,20 @@ final class TextInsertionTests: XCTestCase {
         XCTAssertEqual(order, Array(0..<20))
     }
 
+    /// Bei gesperrtem Mac geht nichts an die Tastatur – auch nicht, was vor dem Sperren schon auf dem Weg war.
+    func testNothingIsTypedWhilePaused() {
+        TextInsertion.isPaused = true
+        defer { TextInsertion.isPaused = false }
+        XCTAssertFalse(TextInsertion.mayType, "gilt beim Nachsehen, vor ⌘V und vor Return")
+        let done = expectation(description: "Antwort")
+        TextInsertion.inspect { target in
+            XCTAssertFalse(target.canType)
+            XCTAssertNil(target.app)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2)
+    }
+
     /// Zwischen Nachsehen und Einfügen kann eine andere App nach vorn kommen – dann geht nichts dorthin.
     func testPastesOnlyWhereItLooked() throws {
         let (looked, other) = try twoOtherApps()
@@ -51,5 +65,20 @@ final class TextInsertionTests: XCTestCase {
         let apps = NSWorkspace.shared.runningApplications.filter { $0 != .current }
         guard apps.count >= 2 else { throw XCTSkip("braucht zwei laufende Apps") }
         return (apps[0], apps[1])
+    }
+}
+
+final class ScreenLockTests: XCTestCase {
+    func testReadsTheSession() {
+        let open: [String: Any] = [kCGSessionOnConsoleKey as String: true]
+        let locked: [String: Any] = [kCGSessionOnConsoleKey as String: true, "CGSSessionScreenIsLocked": true]
+        let behind: [String: Any] = [kCGSessionOnConsoleKey as String: false]
+        XCTAssertFalse(ScreenLock.isLocked(open))
+        XCTAssertFalse(ScreenLock.isAway(open))
+        XCTAssertTrue(ScreenLock.isLocked(locked))
+        XCTAssertTrue(ScreenLock.isAway(locked))
+        XCTAssertTrue(ScreenLock.isAway(behind), "ein anderer Benutzer ist vorn")
+        XCTAssertFalse(ScreenLock.isLocked(behind), "das allein verbietet das Einfügen nicht")
+        XCTAssertFalse(ScreenLock.isAway(nil), "ohne Auskunft gilt der Mac als offen")
     }
 }

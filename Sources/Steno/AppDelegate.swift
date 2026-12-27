@@ -7,7 +7,7 @@ import ServiceManagement
 final class AppState: ObservableObject {
     @Published var modelStatus = L("Wird geladen …")
     @Published var modelReady = false
-    /// „Whisper Large v3 Turbo“, sobald ein Modell läuft.
+    /// „Parakeet v3“, sobald ein Modell läuft.
     @Published var modelName: String?
     @Published var accessibility = false
     @Published var microphone = false
@@ -16,6 +16,7 @@ final class AppState: ObservableObject {
     @Published var pauseMusic = Settings.pauseMusic { didSet { Settings.pauseMusic = pauseMusic } }
     @Published var language = SpeechLanguage.current { didSet { SpeechLanguage.current = language } }
     @Published var sounds = Settings.sounds { didSet { Settings.sounds = sounds } }
+    @Published var liveText = Settings.liveText { didSet { Settings.liveText = liveText } }
     @Published var autoInsert = Settings.autoInsert { didSet { Settings.autoInsert = autoInsert } }
     @Published var hotKey = Settings.hotKey {
         didSet {
@@ -24,6 +25,7 @@ final class AppState: ObservableObject {
         }
     }
     var onKeyChanged: (HotKey) -> Void = { _ in }
+    @Published var translucent = Settings.translucent { didSet { Settings.translucent = translucent } }
     @Published var overlayStyle = Settings.overlayStyle {
         didSet {
             Settings.overlayStyle = overlayStyle
@@ -31,6 +33,13 @@ final class AppState: ObservableObject {
         }
     }
     var onOverlayChanged: (OverlayStyle) -> Void = { _ in }
+    @Published var overlayTone = Settings.overlayTone {
+        didSet {
+            Settings.overlayTone = overlayTone
+            onToneChanged(overlayTone)
+        }
+    }
+    var onToneChanged: (OverlayTone) -> Void = { _ in }
     var previewOverlay: () -> Void = {}
 
     var ready: Bool { modelReady && accessibility && microphone }
@@ -47,9 +56,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let models = ModelStore()
     private let meeting = MeetingSession()
     private let library = MeetingLibrary()
-    private lazy var window = MainWindow(state: state, models: models, meeting: meeting, library: library)
+    private let recordings = RecordingImport()
+    private lazy var window = MainWindow(state: state, models: models, meeting: meeting, library: library, recordings: recordings)
     private lazy var onboarding = Onboarding(state: state, models: models)
     private lazy var quickNote = QuickNote(meeting: meeting, overlay: dictation.overlay)
+    private lazy var voiceEdit = VoiceEdit(overlay: dictation.overlay)
     private lazy var clipboardImages = ClipboardImages(meeting: meeting, overlay: dictation.overlay)
     private var statusItem: NSStatusItem!
     private var subscriptions: Set<AnyCancellable> = []
@@ -83,28 +94,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         keys.hotKey = state.hotKey
         state.onKeyChanged = { [keys, dictation] in
             keys.hotKey = $0
+            keys.editKey = VoiceOptions.shared.editKey(besides: $0)
             dictation.hotKey = $0
         }
         dictation.hotKey = state.hotKey
         dictation.overlay.style = state.overlayStyle
+        dictation.overlay.tone = state.overlayTone
         dictation.warmUp()
+        state.onToneChanged = { [dictation] in
+            dictation.overlay.tone = $0
+            dictation.overlay.preview()
+        }
         state.onOverlayChanged = { [dictation] in
             dictation.overlay.style = $0
             dictation.overlay.preview()
         }
         state.previewOverlay = { [dictation] in dictation.overlay.preview() }
-        keys.handler = { [dictation, quickNote] event in
+        keys.handler = { [dictation, quickNote, voiceEdit] event in
+            if voiceEdit.takes(event) { return }
             if case .note = event { quickNote.show() } else { dictation.handle(event) }
         }
+        setUpVoiceEdit()
         dictation.onRecordingChanged = { [weak self] recording in
             self?.meeting.setDictating(recording)
             self?.keys.isRecording = recording
+            if recording { self?.voiceEdit.dictationStarted() }
             self?.statusItem.button?.image = recording ? Glyph.recording : Glyph.idle
             self?.statusItem.button?.setAccessibilityLabel(recording ? L("Steno – Aufnahme läuft") : "Steno")
         }
-        HistoryStore.shared.onCleared = { [dictation] in dictation.forgetLast() }
+        HistoryStore.shared.onCleared = { [dictation, voiceEdit] in
+            dictation.forgetLast()
+            voiceEdit.forget()
+        }
         observeSystemEvents()
         observeMeeting()
+        observeRecordings()
 
         state.requestAccessibility = { [weak self] in self?.requestAccessibility() }
         state.requestMicrophone = { [weak self] in self?.requestMicrophone() }
@@ -123,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .store(in: &subscriptions)
         // Beim allerersten Start lädt der Assistent das Modell erst, wenn man dort angekommen ist.
         if Onboarding.completed || models.hasAnyModel { models.prepare() }
+        SpeakerModelStore.shared.resume()  // nur, wenn „Personen unterscheiden“ an ist und der Download unterbrochen wurde
         updateModelStatus()
 
         _ = DictionaryStore.shared  // liest woerterbuch.json – und meldet sie, falls sie beschädigt war
@@ -138,6 +163,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        recordings.cancel()
+        if meeting.state != .idle, let folder = meeting.folder { MeetingSummaries.shared.postpone(folder) }
+        voiceEdit.shutdown()
         meeting.shutdown()  // vor dem Diktat: Das schließt das Modell, das die letzten Abschnitte noch braucht
         dictation.shutdown()
         loader.sync { loadedTranscriber?.close() }
@@ -149,18 +177,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    /// Sperren, Ruhezustand, Benutzerwechsel: laufende Aufnahme sofort beenden.
+    /// Aufnahmen, die auf das App-Symbol gezogen oder mit „Öffnen mit“ übergeben wurden. Startet Steno dadurch erst, kommt
+    /// das vor `applicationDidFinishLaunching` an; die Umwandlung wartet dann auf das Modell.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        recordings.add(urls.filter(\.isFileURL))
+    }
+
+    /// Sperren, Ruhezustand, Benutzerwechsel: laufende Aufnahme sofort beenden und ihren Text bis zur Rückkehr aufheben.
     private func observeSystemEvents() {
+        func observe(_ center: NotificationCenter, _ names: [Notification.Name], _ action: @escaping (Dictation) -> Void) {
+            for name in names { center.addObserver(forName: name, object: nil, queue: .main) { [dictation] _ in action(dictation) } }
+        }
         let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
-                     NSWorkspace.sessionDidResignActiveNotification] {
-            workspace.addObserver(forName: name, object: nil, queue: .main) { [dictation] _ in dictation.abortForSystemEvent() }
-        }
-        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsLocked"),
-                                                            object: nil, queue: .main) { [dictation] _ in
-            dictation.abortForSystemEvent()
-        }
+        observe(workspace, [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                            NSWorkspace.sessionDidResignActiveNotification]) { $0.pauseForSystemEvent() }
+        observe(workspace, [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                            NSWorkspace.sessionDidBecomeActiveNotification]) { $0.resumeAfterSystemEvent() }
+        let system = DistributedNotificationCenter.default()
+        observe(system, [Notification.Name("com.apple.screenIsLocked")]) { $0.pauseForSystemEvent() }
+        observe(system, [Notification.Name("com.apple.screenIsUnlocked")]) { $0.resumeAfterSystemEvent(unlocked: true) }
         Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in HistoryStore.shared.expire() }.tolerance = 600
+    }
+
+    /// „Ändern per Stimme“ mit seiner eigenen Taste.
+    private func setUpVoiceEdit() {
+        voiceEdit.output.model = { VoiceRewriter(TextModels.shared) }
+        voiceEdit.connect(to: dictation, keys: keys) { [weak self] in self?.dictation.onRecordingChanged?($0) }
+        let options = VoiceOptions.shared
+        options.onKeyChanged = { [keys, state] in keys.editKey = options.editKey(besides: state.hotKey) }
+        options.onKeyChanged()
     }
 
     // MARK: Modell
@@ -173,14 +218,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         modelLoading = true
         dictation.transcriber = nil
         meeting.transcriber = nil
+        recordings.transcription = nil
         updateModelStatus()
         loader.async {
             let previousURL = self.loadedURL
             self.loadedTranscriber?.close()  // wartet, falls gerade noch ein Diktat damit läuft
             self.loadedTranscriber = nil
-            var transcriber = Transcriber(model: url.path, voiceDetector: Paths.voiceDetector)
+            var transcriber = Transcriber(model: url, voiceDetector: Paths.voiceDetector)
             let loaded = transcriber != nil
-            if !loaded, let previousURL { transcriber = Transcriber(model: previousURL.path, voiceDetector: Paths.voiceDetector) }
+            if !loaded, let previousURL { transcriber = Transcriber(model: previousURL, voiceDetector: Paths.voiceDetector) }
             self.loadedTranscriber = transcriber
             self.loadedURL = transcriber == nil ? nil : (loaded ? url : previousURL)
             DispatchQueue.main.async {
@@ -188,6 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard id == self.loadID else { return }  // inzwischen wurde schon ein anderes Modell gewählt
                 self.dictation.transcriber = transcriber
                 self.meeting.transcriber = transcriber
+                self.recordings.transcription = transcriber.map(MeetingSession.transcription)
                 self.modelLoading = false
                 if !loaded { self.dictation.overlay.showMessage(L("Diese Modelldatei lässt sich nicht laden."), seconds: 3) }
                 self.updateModelStatus()
@@ -219,9 +266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             state.modelName = nil
         } else {
             let name = models.name(of: models.active ?? models.selection)
-            state.modelName = "Whisper " + name
+            state.modelName = name
             state.modelStatus = models.problem.map { "\($0) – " + L("vorübergehend: %@", name) }
-                ?? L("%@ – läuft komplett auf diesem Mac.", "Whisper " + name)
+                ?? L("%@ – läuft komplett auf diesem Mac.", name)
         }
     }
 
@@ -354,38 +401,118 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clipboardImages.stop()
             quickNote.close()  // eine Notiz fände kein laufendes Meeting mehr
             dictation.overlay.endMeeting()
-            statusItem.button?.title = ""
-            statusItem.button?.imagePosition = .imageOnly
-            statusItem.length = NSStatusItem.squareLength
+            updateStatusTitle()
+            // Erst wenn alles aufgeschrieben ist; beim Start der App gibt es noch keinen Ordner.
+            if state == .idle, let folder = meeting.folder { MeetingSummaries.shared.add(folder) }
             return
         }
         clipboardImages.start()
         dictation.overlay.showMeeting(since: meeting.info.startedAt, sources: meeting.info.sources)
-        statusItem.length = NSStatusItem.variableLength
-        statusItem.button?.imagePosition = .imageLeft
-        statusItem.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
-        showElapsedTime()
-        meetingClock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.showElapsedTime() }
+        updateStatusTitle()
+        meetingClock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.updateStatusTitle() }
         meetingClock?.tolerance = 0.2
     }
 
-    private func showElapsedTime() {
-        statusItem.button?.title = MeetingMarkdown.timestamp(Date.now.timeIntervalSince(meeting.info.startedAt))
+    /// Neben dem Symbol steht die Laufzeit eines Meetings, sonst der Fortschritt einer Umwandlung, sonst nichts.
+    private func updateStatusTitle() {
+        var title = ""
+        if meeting.state == .running {
+            title = MeetingMarkdown.timestamp(Date.now.timeIntervalSince(meeting.info.startedAt))
+        } else if let progress = recordings.progress {
+            title = progress.percentText
+        }
+        statusItem.length = title.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
+        statusItem.button?.imagePosition = title.isEmpty ? .imageOnly : .imageLeft
+        statusItem.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        statusItem.button?.title = title
     }
+
+    // MARK: Aufnahme-Dateien
+
+    private func observeRecordings() {
+        MeetingSummaries.shared.onDone = { [weak self] in self?.library.reload() }  // die Suche liest auch die Zusammenfassung
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { MeetingSummaries.shared.resume() }
+        recordings.$progress
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateStatusTitle() }
+            .store(in: &subscriptions)
+        recordings.$progress
+            .map { $0?.name }
+            .removeDuplicates()
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [overlay = dictation.overlay] in overlay.confirm(L("Wird umgewandelt: %@", RecentDictations.preview($0, limit: 40))) }
+            .store(in: &subscriptions)
+        recordings.onOutcome = { [weak self] outcome in
+            guard let self else { return }
+            self.library.reload()
+            if case .success(let item) = outcome.result { MeetingSummaries.shared.add(item.folder) }
+            // Ein Diktat und sein Ergebnis bleiben stehen; im Menü steht es auch danach noch.
+            switch self.dictation.overlay.model.state {
+            case .recording, .working, .result: break
+            case .hidden, .meeting, .message: self.dictation.overlay.showMessage(self.summary(of: outcome), seconds: 4)
+            }
+        }
+    }
+
+    private func summary(of outcome: RecordingImport.Outcome) -> String {
+        let name = RecentDictations.preview(outcome.name, limit: 40)
+        switch outcome.result {
+        case .success: return outcome.incomplete ? L("Protokoll unvollständig: %@", name) : L("Protokoll fertig: %@", name)
+        case .failure(let error): return "\(name): \(error.localizedDescription)"
+        }
+    }
+
+    /// Was gerade umgewandelt wird, samt Abbrechen; danach die Ergebnisse, bis die nächste Umwandlung beginnt.
+    private var recordingItems: [NSMenuItem] {
+        var items = [action(L("Aufnahme-Datei umwandeln …"), #selector(chooseRecordings))]
+        if let progress = recordings.progress {
+            let name = RecentDictations.preview(progress.name, limit: 40)
+            items.append(label(progress.waitsForModel ? L("%@ – wartet auf das Sprachmodell", name) : "\(name) – \(progress.percentText)"))
+            if progress.remaining > 0 { items.append(label(L("Danach noch: %lld", progress.remaining))) }
+            items.append(action(L("Umwandlung abbrechen"), #selector(cancelRecordings)))
+        }
+        items += recordings.outcomes.suffix(3).compactMap { outcome in
+            if outcome.failure != nil { return label(summary(of: outcome)) }
+            guard let item = outcome.transcript else { return nil }  // liegt inzwischen im Papierkorb
+            let open = action(L("Protokoll öffnen: %@", RecentDictations.preview(outcome.name, limit: 40)), #selector(openTranscript(_:)))
+            open.representedObject = item
+            return open
+        }
+        return items
+    }
+
+    @objc private func chooseRecordings() { recordings.choose() }
+
+    @objc private func openTranscript(_ sender: NSMenuItem) {
+        if let item = sender.representedObject as? MeetingLibrary.Item { window.show(item) }
+    }
+
+    @objc private func cancelRecordings() { recordings.cancel() }
 
     // MARK: Menüleiste
 
+    func menuWillOpen(_ menu: NSMenu) { dictation.menuIsOpen = true }
+    func menuDidClose(_ menu: NSMenu) { dictation.menuIsOpen = false }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        menu.addItem(label: state.ready ? L("Steno – bereit")
-                     : state.modelReady ? L("Steno – Einrichtung offen") : "Steno – " + state.modelStatus)
+        menu.addItem(label(state.ready ? L("Steno – bereit")
+                           : state.modelReady ? L("Steno – Einrichtung offen") : "Steno – " + state.modelStatus))
         let key = state.hotKey.symbol
-        menu.addItem(label: L("%@ halten · 2× %@ freihändig · Esc abbrechen · ⌃⌥V erneut einfügen", key, key))
+        menu.addItem(label(L("%@ halten · 2× %@ freihändig · Esc abbrechen · ⌃⌥V erneut einfügen", key, key)))
         if !state.ready, state.modelReady {
             menu.addItem(action(L("⚠︎ Einrichtung abschließen …"), #selector(showStart)))
         }
+        let recent = RecentDictations.items(HistoryStore.shared.recent(), target: self, insert: #selector(insertRecent(_:)),
+                                            copy: #selector(copyRecent(_:)))
+        if !recent.isEmpty {
+            menu.addItem(.separator())
+            recent.forEach(menu.addItem)
+        }
         menu.addItem(.separator())
         menu.addItem(meetingItem)
+        recordingItems.forEach(menu.addItem)
         menu.addItem(.separator())
         menu.addItem(action(L("Steno öffnen …"), #selector(showStart)))
         menu.addItem(action(L("Verlauf …"), #selector(showHistory)))
@@ -394,6 +521,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let copyLast = action(L("Letztes Diktat kopieren"), #selector(copyLast))
         copyLast.isEnabled = lastDictation != nil
         menu.addItem(copyLast)
+        if lastOriginal != nil { menu.addItem(action(L("Original vor dem Glätten kopieren"), #selector(copyOriginal))) }
+        if voiceEdit.canUndo { menu.addItem(action(L("Änderung per Stimme zurücknehmen"), #selector(undoVoiceEdit))) }
         menu.addItem(.separator())
 
         let languages = NSMenu()
@@ -412,6 +541,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(autostart)
         menu.addItem(.separator())
         menu.addItem(action(L("Steno beenden"), #selector(quit)))
+    }
+
+    private func label(_ title: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        return item
     }
 
     private func action(_ title: String, _ selector: Selector) -> NSMenuItem {
@@ -445,6 +580,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let text = lastDictation { TextInsertion.copy(text) }
     }
 
+    private var lastOriginal: String? {
+        dictation.lastText.map { DictationPolish.shared.original(of: $0) } ?? HistoryStore.shared.entries.first?.original
+    }
+
+    @objc private func copyOriginal() {
+        if let text = lastOriginal { TextInsertion.copy(text) }
+    }
+
+    @objc private func undoVoiceEdit() { voiceEdit.undo() }
+
+    @objc private func insertRecent(_ sender: NSMenuItem) {
+        if let text = sender.representedObject as? String { dictation.insertAgain(text) }
+    }
+
+    @objc private func copyRecent(_ sender: NSMenuItem) {
+        if let text = sender.representedObject as? String { TextInsertion.copy(text) }
+    }
+
     @objc private func chooseLanguage(_ sender: NSMenuItem) {
         if let code = sender.representedObject as? String, let language = SpeechLanguage(rawValue: code) {
             SpeechLanguage.current = language
@@ -454,12 +607,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 private extension NSMenu {
-    func addItem(label: String) {
-        let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
-        item.isEnabled = false
-        addItem(item)
-    }
-
     func addSubmenu(_ title: String, _ build: (NSMenu) -> Void) {
         let submenu = NSMenu(title: title)
         build(submenu)

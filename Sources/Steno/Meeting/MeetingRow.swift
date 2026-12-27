@@ -19,19 +19,37 @@ enum MeetingFormat {
     }()
 
     /// „Heute, 14:30“, „Gestern, 14:30“, sonst mit Datum.
-    static func day(_ date: Date) -> String { dayAndTime.string(from: date) }
+    static func day(_ date: Date) -> String {
+        let text = dayAndTime.string(from: date)
+        return text.prefix(1).localizedUppercase + text.dropFirst()  // französisch sonst „aujourd’hui“ am Zeilenanfang
+    }
+
+    /// Leer unter einer Minute, sonst stünde dort „0 Min.“.
+    static func duration(of info: MeetingInfo) -> String {
+        info.duration >= 60 ? length.string(from: info.duration) ?? "" : ""
+    }
 
     static func summary(of info: MeetingInfo) -> String {
-        // Unter einer Minute würde „0 Min.“ dastehen – dann lieber gar keine Dauer.
-        [day(info.startedAt), info.duration >= 60 ? length.string(from: info.duration) ?? "" : "", info.participants]
+        [day(info.startedAt), duration(of: info), info.participants]
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
     }
 }
 
-/// Zeile für ein Meeting: Titel, darunter Datum, Dauer und Teilnehmer.
+/// Zeigt, dass die Zeile weiterführt.
+struct Chevron: View {
+    var body: some View {
+        Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Zeile für ein Meeting: Titel, darunter Datum, Dauer und Teilnehmer – oder `detail`.
 struct MeetingRow: View {
     let info: MeetingInfo
+    var detail: String?
+    /// `detail` nennt ein Problem.
+    var warns = false
     let action: () -> Void
     @State private var hovering = false
 
@@ -39,17 +57,16 @@ struct MeetingRow: View {
         Button(action: action) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(info.title).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
-                    Text(MeetingFormat.summary(of: info)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                    Text(info.title).font(.rowTitle).foregroundStyle(Theme.ink).lineLimit(1)
+                    Text(detail ?? MeetingFormat.summary(of: info)).font(.time).foregroundStyle(warns ? Theme.accentText : Theme.quiet)
+                        .lineLimit(detail == nil ? 1 : 3).multilineTextAlignment(.leading)
                 }
                 Spacer(minLength: 12)
-                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
+                Chevron()
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(hovering ? 0.025 : 0))
+            .rowHover(hovering)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

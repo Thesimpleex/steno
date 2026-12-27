@@ -60,9 +60,27 @@ final class TextCleanupTests: XCTestCase {
     func testLongTextStaysFast() {
         let long = String(repeating: "wir sprechen lange ohne punkt und komma ", count: 600)  // etwa 24 000 Zeichen
         let many = Vocabulary(words: (0..<100).map { "Begriff\($0)" } + ["Meyer"], replacements: [])
-        let start = Date()
-        _ = TextCleanup.apply(long, many, language: "de")
-        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0)
+        // Gemessen an gleichartiger Arbeit, die unter derselben Last läuft: So zählt nicht, was der Mac sonst noch tut.
+        let ratios = (0..<3).map { _ in
+            let before = Self.seconds(Self.yardstick), work = Self.seconds { _ = TextCleanup.apply(long, many, language: "de") }
+            return work / ((before + Self.seconds(Self.yardstick)) / 2)
+        }
+        XCTAssertLessThan(ratios.min()!, 5, "üblich ist gut 1; auf einem ruhigen M5 sind das 0,06 s")
+    }
+
+    /// Rechenzeit dieses Threads, ohne die Zeit, in der andere Programme dran waren.
+    private static func seconds(_ work: () -> Void) -> Double {
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        work()
+        return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9
+    }
+
+    private static func yardstick() {
+        var letters = 0
+        for i in 0..<10_000 {
+            letters += "Wir sprechen \(i) lange".lowercased().split(separator: " ").map { $0.filter(\.isLetter).count }.reduce(0, +)
+        }
+        XCTAssertGreaterThan(letters, 0)
     }
 
     func testKeepsEndings() {

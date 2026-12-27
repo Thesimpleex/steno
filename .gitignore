@@ -1,5 +1,6 @@
 .build/
 build/
 *.dmg
+!Resources/dmg/template.dmg
 .DS_Store
 .swiftpm/

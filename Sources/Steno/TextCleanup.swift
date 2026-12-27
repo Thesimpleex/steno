@@ -70,7 +70,7 @@ enum TextCleanup {
         for sentence in sentences {
             let words = sentence.lowercased().split { !$0.isLetter && !$0.isNumber }
             let key = words.joined(separator: " ")
-            if words.count >= 3, key == previous { continue }
+            if words.count >= 3, key == previous, !DictationCommands.isCommand(sentence) { continue }
             previous = key
             result += sentence
         }

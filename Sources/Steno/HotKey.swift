@@ -60,6 +60,9 @@ enum HotKey: String, CaseIterable, Identifiable {
         }
     }
 
+    /// `name` ohne das Zeichen, wo die Tastenkappe es schon zeigt. Bei fn gehört es zum Namen.
+    var plainName: String { self == .function ? name : name.replacingOccurrences(of: " " + symbol, with: "") }
+
     /// Kurz, für Meldungen: „linke ⌥“.
     var shortName: String {
         switch self {

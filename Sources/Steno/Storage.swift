@@ -48,6 +48,33 @@ enum Settings {
         set { defaults.set(newValue, forKey: "einfuegen") }
     }
 
+    static let polishKey = "glaetten"
+    /// Füllwörter und Versprecher aus dem Diktat nehmen. Ab Werk aus.
+    static var polish: Bool { defaults.bool(forKey: polishKey) }
+
+    static let summariesKey = "zusammenfassen"
+    /// Beendete Meetings und umgewandelte Aufnahmen zusammenfassen. Ab Werk aus.
+    static var summaries: Bool { defaults.bool(forKey: summariesKey) }
+
+    /// Schon während der Aufnahme mitlesen, was verstanden wurde.
+    static var liveText: Bool {
+        get { defaults.object(forKey: "liveText") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "liveText") }
+    }
+
+    static let translucentKey = "durchscheinend"
+
+    /// Fenster und Aufnahme-Anzeige aus Glas statt aus deckenden Flächen.
+    static var translucent: Bool {
+        get { defaults.object(forKey: translucentKey) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: translucentKey) }
+    }
+
+    static var overlayTone: OverlayTone {
+        get { defaults.string(forKey: "anzeigeFarbe").flatMap(OverlayTone.init(rawValue:)) ?? .light }
+        set { defaults.set(newValue.rawValue, forKey: "anzeigeFarbe") }
+    }
+
     static var overlayStyle: OverlayStyle {
         get { defaults.string(forKey: "anzeige").flatMap(OverlayStyle.init(rawValue:)) ?? .automatic }
         set { defaults.set(newValue.rawValue, forKey: "anzeige") }
@@ -84,13 +111,15 @@ struct HistoryEntry: Codable, Identifiable {
     var id = UUID()
     var date: Date
     var text: String
+    /// Wie es gesagt wurde, falls der Text geglättet ist.
+    var original: String?
 }
 
 final class HistoryStore: ObservableObject {
     static let shared = HistoryStore()
 
     @Published private(set) var entries: [HistoryEntry]  // neueste zuerst
-    @Published var retentionDays = Settings.historyDays {
+    @Published var retentionDays: Int {
         didSet {
             Settings.historyDays = retentionDays
             expire()
@@ -101,17 +130,21 @@ final class HistoryStore: ObservableObject {
     var onCleared: (() -> Void)?
     /// Schreibt die Datei der Reihe nach, damit der Hauptthread nach einem Diktat nicht darauf wartet.
     private let writer = DispatchQueue(label: "steno.history", qos: .utility)
+    private let file: URL
 
-    private init() {
+    /// Die Tests nehmen eine eigene Datei, nie den echten Verlauf.
+    init(file: URL = Paths.history, retentionDays: Int = Settings.historyDays) {
+        self.file = file
+        _retentionDays = Published(initialValue: retentionDays)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        entries = readJSON(Paths.history) { try decoder.decode([HistoryEntry].self, from: $0) } ?? []
+        entries = readJSON(file) { try decoder.decode([HistoryEntry].self, from: $0) } ?? []
         expire()
     }
 
-    func add(_ text: String) {
+    func add(_ text: String, original: String? = nil) {
         guard retentionDays > 0 else { return }
-        entries.insert(HistoryEntry(date: .now, text: text), at: 0)
+        entries.insert(HistoryEntry(date: .now, text: text, original: original), at: 0)
         dropExpired()
         save()
     }
@@ -133,9 +166,19 @@ final class HistoryStore: ObservableObject {
         if dropExpired() { save() }
     }
 
+    /// Die neuesten Diktate für die Menüleiste. Was abgelaufen ist, zählt nicht, auch wenn es noch nicht weggeräumt ist;
+    /// bei „Nicht speichern“ gibt es keine.
+    func recent(_ count: Int = 5) -> [HistoryEntry] {
+        guard retentionDays > 0 else { return [] }
+        let cutoff = self.cutoff
+        return Array(entries.lazy.filter { $0.date >= cutoff }.prefix(count))
+    }
+
+    private var cutoff: Date { Date.now.addingTimeInterval(-Double(retentionDays) * 86_400) }
+
     @discardableResult
     private func dropExpired() -> Bool {
-        let cutoff = Date.now.addingTimeInterval(-Double(retentionDays) * 86_400)
+        let cutoff = self.cutoff
         let count = entries.count
         entries.removeAll { $0.date < cutoff }
         return entries.count != count
@@ -148,14 +191,14 @@ final class HistoryStore: ObservableObject {
 
     private func save() {
         let entries = self.entries
-        writer.async {
+        writer.async { [file] in
             guard !entries.isEmpty else {
-                try? FileManager.default.removeItem(at: Paths.history)
+                try? FileManager.default.removeItem(at: file)
                 return
             }
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
-            try? encoder.encode(entries).write(to: Paths.history, options: .atomic)
+            try? encoder.encode(entries).write(to: file, options: .atomic)
         }
     }
 }
@@ -174,8 +217,6 @@ struct Replacement: Codable, Identifiable {
 struct Vocabulary {
     var words: [String]
     var replacements: [Replacement]
-
-    var whisperPrompt: String { words.isEmpty ? "" : words.joined(separator: ", ") + "." }
 }
 
 final class DictionaryStore: ObservableObject {

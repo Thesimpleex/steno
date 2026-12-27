@@ -7,6 +7,15 @@ enum MeetingStore {
 
     static var root: URL { rootOverride ?? URL(fileURLWithPath: Settings.meetingFolder, isDirectory: true) }
 
+    /// Legt die Ablage an, falls es sie noch nicht gibt, und wirft, wenn man dort nichts speichern kann.
+    static func checkRoot() throws {
+        let parent = root
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        guard FileManager.default.isWritableFile(atPath: parent.path) else {
+            throw MeetingError.folderUnavailable(parent.lastPathComponent)
+        }
+    }
+
     /// Legt den Ordner „2026-09-28 14-30 Titel“ in der Ablage an.
     static func makeFolder(for info: MeetingInfo) throws -> URL {
         let files = FileManager.default
@@ -29,17 +38,27 @@ enum MeetingStore {
 
     /// Schreibt meeting.json und Protokoll.md, jeweils atomar. Fehlt der Ordner – verschoben oder von iCloud ausgelagert –,
     /// wird er neu angelegt; sonst schlüge jedes weitere Speichern fehl.
-    static func write(_ file: MeetingFile, to folder: URL) throws {
+    static func write(_ file: MeetingFile, to folder: URL) throws { try write(file, to: folder, markdown: MeetingMarkdown.render(file)) }
+
+    /// `markdown`: ein von Hand ergänztes Protokoll, das nicht neu gebaut werden darf. nil: Es bleibt, wie es ist.
+    static func write(_ file: MeetingFile, to folder: URL, markdown: String?) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try encoder.encode(file).write(to: folder.appendingPathComponent(MeetingFile.fileName), options: .atomic)
-            try Data(MeetingMarkdown.render(file).utf8).write(to: folder.appendingPathComponent(MeetingFile.markdownName), options: .atomic)
+            if let markdown { try Data(markdown.utf8).write(to: folder.appendingPathComponent(MeetingFile.markdownName), options: .atomic) }
         } catch {
             throw MeetingError.folderUnavailable(folder.lastPathComponent)
         }
+    }
+
+    /// Speichert eine Änderung an einem fertigen Meeting; false, wenn das nicht ging. Anders als beim laufenden Meeting
+    /// entsteht kein neuer Ordner: Ist er weg, hat ihn jemand verschoben oder gelöscht.
+    static func update(_ file: MeetingFile, in folder: URL) -> Bool {
+        FileManager.default.fileExists(atPath: folder.appendingPathComponent(MeetingFile.fileName).path)
+            && (try? write(file, to: folder)) != nil
     }
 
     /// Nil bei jedem Fehler: Eine beschädigte oder von Hand bearbeitete Datei darf die App nie zum Absturz bringen.

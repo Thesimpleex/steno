@@ -108,7 +108,7 @@ final class QuickNote: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
         let hint = NSTextField(labelWithString: L("Return speichert · leer: Markierung · ! am Anfang: Aufgabe · Esc schließt"))
         hint.font = .systemFont(ofSize: 11.5)
-        hint.textColor = .secondaryLabelColor
+        hint.textColor = NSColor(Theme.quiet)  // `secondaryLabelColor` ist hier zu blass (4,3 : 1)
         hint.lineBreakMode = .byTruncatingTail
         hint.frame = NSRect(x: 18, y: 14, width: Self.size.width - 36, height: 15)
 

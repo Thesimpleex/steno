@@ -6,6 +6,10 @@ import SwiftUI
 ///
 ///     Steno --snapshots <ordner> [--lang en|de|fr]   alle Seiten als PNG, hell und dunkel
 ///     Steno --marketing <ordner> [--lang en|de|fr]   Bilder für README und Webseite
+///     Steno --live <ordner> [--lang en|de|fr]        ein nachgestelltes Diktat mit Live-Text, Bild für Bild
+///
+/// Mit `--only <text>` entstehen nur die Bilder, deren Name den Text enthält (etwa `--only light`) – so lassen sich
+/// mehrere Aufrufe nebeneinander starten.
 ///
 /// Die Bilder entstehen ohne Bildschirmaufnahme und mit Beispieldaten in einem eigenen Ordner.
 enum DevTools {
@@ -16,10 +20,20 @@ enum DevTools {
         func value(after flag: String) -> String? {
             arguments.firstIndex(of: flag).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         }
-        guard let folder = value(after: "--snapshots") ?? value(after: "--marketing") else { return nil }
+        if let cases = value(after: "--polish") { return PolishBench.run(cases, into: arguments[arguments.firstIndex(of: "--polish")! + 2], replay: value(after: "--replay")) }
+        if let transcript = value(after: "--summarize") { return SummaryBench.run(transcript, into: arguments[arguments.firstIndex(of: "--summarize")! + 2], cache: value(after: "--cache")) }
+        if let cases = value(after: "--edit") { return VoiceBench.run(cases, into: arguments[arguments.firstIndex(of: "--edit")! + 2], isRaw: arguments.contains("--raw")) }
+        guard let folder = value(after: "--snapshots") ?? value(after: "--marketing") ?? value(after: "--live") else { return nil }
         let language = value(after: "--lang")
+        only = value(after: "--only")
         prepare(language: language)
-        if arguments.contains("--marketing") { marketing(into: folder) } else { snapshots(into: folder) }
+        if arguments.contains("--marketing") {
+            marketing(into: folder)
+        } else if arguments.contains("--live") {
+            live(into: folder)
+        } else {
+            snapshots(into: folder)
+        }
         return 0
     }
 
@@ -68,6 +82,7 @@ enum DevTools {
         MeetingStore.rootOverride = folder.appendingPathComponent("Steno Meetings", isDirectory: true)
         meetingSamples = makeMeetingSamples()
 
+        Translucent.available = false
         NSApplication.shared.setActivationPolicy(.accessory)
         NSApplication.shared.applicationIconImage = NSImage(contentsOf: root.appendingPathComponent("Resources/AppIcon.icns"))
     }
@@ -139,8 +154,14 @@ enum DevTools {
         var finished = running
         finished.startedAt = .now.addingTimeInterval(-2 * hour)
         finished.duration = 415
+        let summary = MeetingSummary(
+            keyPoints: [.init(text: pick("Das Design ist freigegeben, die Umsetzung startet diese Woche.", "The design is signed off and the build starts this week.",
+                                         "Le design est validé, le développement commence cette semaine."), offset: 24),
+                        .init(text: pick("Das Budget liegt etwa fünf Prozent unter dem Plan.", "The budget is about five percent under plan.",
+                                         "Le budget est environ cinq pour cent sous le plan."), offset: 305)],
+            tasks: [.init(text: pick("die Texte schicken", "send the copy", "envoyer les textes"), offset: 121, due: pick("morgen früh", "tomorrow morning", "demain matin"))])
         let files: [MeetingFile] = [
-            MeetingFile(info: finished, entries: timeline),
+            MeetingFile(info: finished, entries: timeline, summary: summary),
             MeetingFile(info: MeetingInfo(title: pick("Kundengespräch Meyer", "Client call Meyer", "Appel client Meyer"),
                                           startedAt: .now.addingTimeInterval(-26 * hour), duration: 47 * 60 + 12,
                                           participants: others, othersName: others, sources: both), entries: []),
@@ -152,6 +173,51 @@ enum DevTools {
                                           participants: pick("Herr Schulz", "Mr. Schulz", "M. Schulz"), sources: .systemAudio), entries: []),
         ]
         return MeetingSamples(files: files, timeline: timeline, running: running)
+    }
+
+    /// Ein Gespräch, in dem Steno drei Andere unterschieden hat; eine Stelle blieb unsicher, eine Person ist schon benannt.
+    private static func peopleSample() -> MeetingFile {
+        let said: [(TimeInterval, Speaker, Int?, String)] = [
+            (6, .you, nil, pick("Dann fangen wir an. Anna, magst du kurz sagen, wo wir stehen?", "Let's get started. Anna, could you say where we are?",
+                                "Alors, commençons. Anna, tu peux dire où nous en sommes ?")),
+            (13, .others, 1, pick("Gerne. Die neue Startseite ist fertig, die Texte sind auf Deutsch und Englisch geprüft.",
+                                  "Sure. The new home page is done, and the copy has been checked in German and English.",
+                                  "Volontiers. La nouvelle page d’accueil est prête, les textes sont relus en allemand et en anglais.")),
+            (24, .others, 1, pick("Es fehlt nur noch die Freigabe für die Bilder.", "All that's missing is the sign-off for the images.",
+                                  "Il ne manque plus que la validation des images.")),
+            (31, .others, 2, pick("Die bekommt ihr heute Nachmittag von mir. Zwei Motive würde ich noch austauschen.",
+                                  "You'll get that from me this afternoon. I'd still swap two of them.",
+                                  "Vous l’aurez cet après-midi. J’en remplacerais encore deux.")),
+            (42, .others, nil, pick("Ja, genau.", "Yes, exactly.", "Oui, exactement.")),
+            (45, .others, 3, pick("Von meiner Seite passt der Termin am Donnerstag. Die Technik ist seit gestern umgestellt.",
+                                  "Thursday works for me. The technical side was switched over yesterday.",
+                                  "De mon côté, jeudi convient. La partie technique est basculée depuis hier.")),
+            (58, .you, nil, pick("Sehr gut. Dann geht die Seite am Donnerstag um zehn online.", "Great. Then the site goes live on Thursday at ten.",
+                                 "Très bien. Le site sera donc en ligne jeudi à dix heures.")),
+            (66, .others, 2, pick("Ich bin um zehn erreichbar, falls noch etwas ist.", "I'll be around at ten in case anything comes up.",
+                                  "Je serai joignable à dix heures, au cas où.")),
+        ]
+        let info = MeetingInfo(title: pick("Freigabe Startseite", "Home page sign-off", "Validation page d’accueil"), startedAt: .now.addingTimeInterval(-5_400),
+                               duration: 74, sources: [.microphone, .systemAudio],
+                               people: [MeetingPerson(id: 1, name: "Anna"), MeetingPerson(id: 2), MeetingPerson(id: 3)])
+        return MeetingFile(info: info, entries: said.map { MeetingEntry(offset: $0.0, kind: .speech($0.1, $0.3), person: $0.2) })
+    }
+
+    /// Der Schalter „Personen unterscheiden“, während das Modell lädt und nach einem Fehler.
+    private static func speakerSettings(failing: Bool, dark: Bool) -> NSBitmapImageRep? {
+        let store = SpeakerModelStore(folder: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                                      defaults: UserDefaults(suiteName: "steno-devtools-\(UUID().uuidString)")!) { _, progress in
+            if failing { throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: L("Der Server hat die Datei nicht geliefert.")]) }
+            progress(82_000_000)
+            try await Task.sleep(for: .seconds(60))
+            throw CancellationError()
+        }
+        store.turn(on: true)
+        RunLoop.main.run(until: .now + 0.3)
+        let content = NSHostingView(rootView: SpeakerSettings(store: store).padding(20).frame(width: 640).fixedSize().background(Theme.page))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: content.fittingSize), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = content
+        return render(window, dark: dark, colorfulButtons: false)
     }
 
     /// Legt die Beispiele in die Ablage, zum ersten auch das Bild aus seiner Zeitleiste, und liefert das erste.
@@ -169,6 +235,28 @@ enum DevTools {
             try? sampleImage()?.write(to: first.folder.appendingPathComponent(MeetingFile.imageFolder).appendingPathComponent(name))
         }
         return first
+    }
+
+    /// Umwandlungen unterwegs und danach, mit allem, was schiefgehen kann.
+    private static func recordingSamples(_ finished: MeetingLibrary.Item?) -> [(String, RecordingImport)] {
+        guard let finished else { return [] }
+        func done(_ name: String, incomplete: Bool = false) -> RecordingImport.Outcome {
+            var info = finished.info
+            info.title = name
+            return .init(name: name, result: .success(MeetingLibrary.Item(folder: finished.folder, info: info)), incomplete: incomplete)
+        }
+        func failed(_ name: String, _ error: RecordingError) -> RecordingImport.Outcome { .init(name: name, result: .failure(error)) }
+        let interview = pick("Interview Frau Meyer", "Interview Ms. Meyer", "Entretien Mme Meyer")
+        let memo = pick("Sprachmemo 14", "Voice memo 14", "Mémo vocal 14")
+        let call = pick("Besprechung Lizenzfragen", "Licence review", "Réunion licences")
+        let waiting = [memo, "2026-12-03 Team Web Sprint Review mit Agentur und Datenschutz final"].map { URL(fileURLWithPath: "/\($0).m4a") }
+        return [
+            ("import", RecordingImport(progress: .init(name: call, fraction: 0.42, remaining: 2), waiting: waiting, outcomes: [done(interview)])),
+            ("import-many", RecordingImport(progress: .init(name: call, remaining: 9, waitsForModel: true),
+                                            waiting: (1...9).map { URL(fileURLWithPath: "/\(memo)-\($0).m4a") })),
+            ("import-done", RecordingImport(outcomes: [done(interview), done(call, incomplete: true), failed("Scan 0815", .unreadable),
+                                                       failed(memo, .noSpeech), failed("Screencast", .noSound)])),
+        ]
     }
 
     /// Ein erfundenes Bildschirmfoto: ein Fenster mit Säulendiagramm.
@@ -195,16 +283,16 @@ enum DevTools {
 
     private static func states() -> (setup: AppState, ready: AppState, models: ModelStore) {
         let models = ModelStore()
-        models.pretendActive(ModelCatalog.recommended.file)
-        let status = L("%@ – läuft komplett auf diesem Mac.", "Whisper Large v3 Turbo")
+        models.pretendActive(ModelCatalog.recommended().file)
+        let status = L("%@ – läuft komplett auf diesem Mac.", ModelCatalog.recommended().name)
         let setup = AppState()
         setup.modelStatus = status
         setup.modelReady = true
-        setup.modelName = "Whisper Large v3 Turbo"
+        setup.modelName = ModelCatalog.recommended().name
         let ready = AppState()
         ready.modelStatus = status
         ready.modelReady = true
-        ready.modelName = "Whisper Large v3 Turbo"
+        ready.modelName = ModelCatalog.recommended().name
         ready.accessibility = true
         ready.microphone = true
         return (setup, ready, models)
@@ -239,23 +327,123 @@ enum DevTools {
             save(main(.settings, ready, models, dark: dark, height: 900, scrolledBy: 3000), to: "\(folder)/main-settings-bottom-\(suffix).png")
             save(main(.start, setup, models, dark: dark), to: "\(folder)/main-setup-\(suffix).png")
             save(main(.start, setup, models, dark: dark, scrolledBy: 180), to: "\(folder)/main-setup-scrolled-\(suffix).png")
-            save(main(.start, ready, models, dark: dark, width: 860, height: 540), to: "\(folder)/main-start-small-\(suffix).png")
+            save(main(.start, ready, models, dark: dark, width: 780, height: 540), to: "\(folder)/main-start-small-\(suffix).png")
             save(main(.start, ready, models, dark: dark, meeting: running), to: "\(folder)/main-start-running-\(suffix).png")
             save(main(.meetings, ready, models, dark: dark, meeting: running), to: "\(folder)/main-meetings-running-\(suffix).png")
             save(main(.meetings, ready, models, dark: dark, meeting: started), to: "\(folder)/main-meetings-started-\(suffix).png")
-            save(main(.meetings, ready, models, dark: dark, width: 860, height: 540, meeting: running),
+            save(main(.meetings, ready, models, dark: dark, width: 780, height: 540, meeting: running),
                  to: "\(folder)/main-meetings-running-small-\(suffix).png")
             save(main(.meetings, ready, models, dark: dark, meeting: finishing), to: "\(folder)/main-meetings-finishing-\(suffix).png")
             save(main(.meetings, ready, models, dark: dark, height: 1100, opened: finished), to: "\(folder)/main-meetings-detail-\(suffix).png")
+            for (name, recordings) in recordingSamples(finished) {
+                save(main(.meetings, ready, models, dark: dark, height: 760, recordings: recordings), to: "\(folder)/main-meetings-\(name)-\(suffix).png")
+            }
             for step in Step.allCases {
                 save(onboarding(step, setup, models, dark: dark), to: "\(folder)/onboarding-\(step.rawValue)-\(suffix).png")
             }
+            save(onboarding(.accessibility, setup, models, dark: dark, asked: true), to: "\(folder)/onboarding-3-asked-\(suffix).png")
+            setup.microphoneDenied = true
+            save(onboarding(.microphone, setup, models, dark: dark), to: "\(folder)/onboarding-2-denied-\(suffix).png")
+            setup.microphoneDenied = false
+        }
+        var longInfo = meetingSamples.running
+        longInfo.title = "Abstimmung zum Relaunch der Webseite mit Agentur, Datenschutz und Geschäftsführung"
+        longInfo.othersName = "Frau Dr. Meyer-Lorenz und Herr Kaya"
+        longInfo.startedAt = .now.addingTimeInterval(-3735)  // über eine Stunde: Die Uhr braucht mehr Platz
+        let long = MeetingSession(state: .running, info: longInfo, entries: meetingSamples.timeline, folder: finished?.folder)
+        for dark in [false, true] {  // nach den anderen: Das laufende Meeting schreibt Titel und Namen in den Beispielordner
+            save(main(.meetings, ready, models, dark: dark, width: 780, height: 540, meeting: long),
+                 to: "\(folder)/main-meetings-running-long-\(dark ? "dark" : "light").png")
+        }
+        let people = peopleSample(), peopleFolder = MeetingStore.root.appendingPathComponent("5 \(people.info.title)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: peopleFolder, withIntermediateDirectories: true)
+        try? MeetingStore.write(people, to: peopleFolder)
+        var talkInfo = people.info
+        talkInfo.startedAt = .now.addingTimeInterval(-74)
+        let talk = MeetingSession(state: .running, info: talkInfo, entries: people.entries)
+        for dark in [false, true] {
+            let suffix = dark ? "dark" : "light"
+            save(main(.meetings, ready, models, dark: dark, height: 760, opened: MeetingLibrary.Item(folder: peopleFolder, info: people.info)),
+                 to: "\(folder)/main-meetings-people-\(suffix).png")
+            save(main(.meetings, ready, models, dark: dark, height: 760, meeting: talk), to: "\(folder)/main-meetings-people-running-\(suffix).png")
+            save(speakerSettings(failing: false, dark: dark), to: "\(folder)/settings-people-loading-\(suffix).png")
+            save(speakerSettings(failing: true, dark: dark), to: "\(folder)/settings-people-failed-\(suffix).png")
+        }
+        for dark in [false, true] {  // ganz am Ende: danach ist der Verlauf leer
+            let suffix = dark ? "dark" : "light"
+            if !dark {
+                HistoryStore.shared.deleteAll()
+                MeetingStore.rootOverride = FileManager.default.temporaryDirectory.appendingPathComponent("steno-devtools-empty")
+            }
+            save(main(.history, ready, models, dark: dark), to: "\(folder)/main-history-empty-\(suffix).png")
+            save(main(.start, ready, models, dark: dark), to: "\(folder)/main-start-empty-\(suffix).png")
         }
         for style in [OverlayStyle.notch, .bubble] {
             for (name, state, hovering) in overlayStates {
                 save(overlay(state, style: style, backdrop: true, hovering: hovering), to: "\(folder)/\(style)-\(name).png")
             }
             save(overlay(.meeting, style: style, backdrop: true, hovering: true, note: true), to: "\(folder)/\(style)-meeting-note.png")
+            for (name, state, text) in liveStates {
+                save(overlay(state, style: style, backdrop: true, live: text), to: "\(folder)/\(style)-\(name).png")
+            }
+        }
+    }
+
+    // MARK: Live-Text
+
+    /// Ein Diktat, wie Whisper es unterwegs versteht: Am Ende steht immer etwas, das sich noch ändern kann.
+    private static var dictation: String {
+        pick("Kannst du mir bis Freitag die überarbeitete Präsentation schicken? Dann schaue ich sie mir am Wochenende an, "
+                + "und wir besprechen am Montag, was noch fehlt. Frau Meyer ist auch dabei.",
+             "Can you send me the revised deck by Friday? I'll go through it over the weekend, and on Monday we'll talk about "
+                + "what is still missing. Ms. Meyer will join us as well.",
+             "Pouvez-vous m’envoyer la présentation révisée d’ici vendredi ? Je la relirai ce week-end, et lundi nous verrons "
+                + "ce qui manque encore. Mme Meyer sera là aussi.")
+    }
+
+    /// Die ersten `count` Wörter; die letzten `open` davon sind noch vorläufig.
+    private static func heard(_ count: Int, open: Int = 4) -> LiveText {
+        let words = dictation.split(separator: " ").prefix(count)
+        return LiveText(confirmed: words.dropLast(open).joined(separator: " "), tentative: words.suffix(open).joined(separator: " "))
+    }
+
+    private static var liveStates: [(String, OverlayModel.State, LiveText)] {
+        [("live-start", .recording(handsFree: false), heard(3, open: 3)), ("live-text", .recording(handsFree: false), heard(13)),
+         ("live-handsfree", .recording(handsFree: true), heard(30)), ("live-working", .working, heard(30, open: 0))]
+    }
+
+    /// Alle 0,1 s ein Bild, für Notch und Blase – so sieht man Sprünge und Flackern, ohne die App zu bedienen.
+    private static func live(into folder: String) {
+        try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        for style in [OverlayStyle.notch, .bubble] where only == nil || only == style.rawValue {
+            let model = overlayModel(style)
+            model.meetingRunning = false
+            model.state = .hidden
+            let window = overlayWindow(OverlayView(model: model, overlay: nil), backdrop: true)
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.alphaValue = 0
+            window.orderFrontRegardless()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+            model.beginRecording(since: .now)
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { model.state = .recording(handsFree: true) }
+            for frame in 0..<180 {  // alle 50 ms eins
+                model.push(level: Float(0.01 + 0.12 * abs(sin(Double(frame) * 0.45)) * abs(cos(Double(frame) * 0.15))))
+                // Alle 0,8 s ein neuer Stand; dazwischen einmal ein Verhörer am Ende, der sich danach berichtigt.
+                if frame >= 16, frame % 16 == 0, frame < 160 {
+                    var text = heard(frame / 16 * 3 + 1)
+                    if frame % 48 == 0 { text.tentative = String(text.tentative.dropLast(2)) + "ng" }
+                    model.liveText = text
+                }
+                if frame == 160 {
+                    model.stopClock()
+                    model.state = .working
+                }
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+                guard let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                view.cacheDisplay(in: view.bounds, to: rep)
+                save(rep, to: "\(folder)/\(style)-\(String(format: "%03d", frame)).png")
+            }
+            window.orderOut(nil)
         }
     }
 
@@ -292,6 +480,9 @@ enum DevTools {
                 save(overlay(state, style: style, backdrop: false, hovering: hovering), to: "\(folder)/\(style)-\(name).png")
             }
             save(overlay(.meeting, style: style, backdrop: false, hovering: true, note: true), to: "\(folder)/\(style)-meeting-note.png")
+            for (name, state, text) in liveStates {
+                save(overlay(state, style: style, backdrop: false, live: text), to: "\(folder)/\(style)-\(name).png")
+            }
         }
         if let window = main(.start, ready, models, dark: false, colorfulButtons: true) {
             save(framed(window), to: "\(folder)/readme-hero.png")
@@ -311,16 +502,17 @@ enum DevTools {
     private static func main(_ page: Page, _ state: AppState, _ models: ModelStore, dark: Bool,
                              width: CGFloat = 880, height: CGFloat = 620, colorfulButtons: Bool = false,
                              scrolledBy offset: CGFloat = 0, meeting: MeetingSession = MeetingSession(),
-                             opened: MeetingLibrary.Item? = nil) -> NSBitmapImageRep? {
+                             opened: MeetingLibrary.Item? = nil,
+                             recordings: RecordingImport = RecordingImport()) -> NSBitmapImageRep? {
         let navigation = Navigation()
         navigation.page = page
         navigation.meeting = opened
         let window = MainWindow.makeWindow(RootView(navigation: navigation, state: state, models: models,
-                                                    meeting: meeting, library: MeetingLibrary()))
+                                                    meeting: meeting, library: MeetingLibrary(), recordings: recordings))
         window.setContentSize(NSSize(width: width, height: height))
         return render(window, dark: dark, colorfulButtons: colorfulButtons) {
             // Ein geöffnetes Fenster hat beim Meeting den Cursor im Notizfeld; ohne Tastaturfokus würde sonst das erste Feld markiert.
-            if meeting.state == .running { window.makeFirstResponder(textField(placeholder: L("Notiz hinzufügen …"), in: window.contentView)) }
+            if meeting.state == .running { window.makeFirstResponder(textFields(in: window.contentView).last) }
             guard offset > 0, let scroll = firstScrollView(in: window.contentView) else { return }
             let end = max(0, (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height)
             scroll.contentView.scroll(to: NSPoint(x: 0, y: min(scroll.contentView.bounds.minY + offset, end)))
@@ -328,11 +520,11 @@ enum DevTools {
         }
     }
 
-    private static func textField(placeholder: String, in view: NSView?) -> NSTextField? {
-        guard let view else { return nil }
-        if let field = view as? NSTextField, field.placeholderString == placeholder { return field }
-        for child in view.subviews { if let found = textField(placeholder: placeholder, in: child) { return found } }
-        return nil
+    /// Alle Eingabefelder, von oben nach unten; das Notizfeld ist im laufenden Meeting das letzte.
+    private static func textFields(in view: NSView?) -> [NSTextField] {
+        guard let view else { return [] }
+        if let field = view as? NSTextField, field.isEditable { return [field] }
+        return view.subviews.flatMap(textFields).sorted { $0.convert(NSPoint.zero, to: nil).y > $1.convert(NSPoint.zero, to: nil).y }
     }
 
     private static func firstScrollView(in view: NSView?) -> NSScrollView? {
@@ -343,20 +535,41 @@ enum DevTools {
     }
 
     private static func onboarding(_ step: Step, _ state: AppState, _ models: ModelStore, dark: Bool,
-                                   colorfulButtons: Bool = false) -> NSBitmapImageRep? {
+                                   colorfulButtons: Bool = false, asked: Bool = false) -> NSBitmapImageRep? {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 600),
                               styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.contentView = NSHostingView(rootView: OnboardingView(state: state, models: models, finish: { _ in }, step: step))
-        return render(window, dark: dark, colorfulButtons: colorfulButtons)
+        window.contentView = NSHostingView(rootView: OnboardingView(state: state, models: models, finish: { _ in }, step: step,
+                                                                          askedForAccessibility: asked))
+        // Zur Begrüßung schreibt sich das Zeichen erst.
+        return render(window, dark: dark, colorfulButtons: colorfulButtons, settle: step == .welcome ? 2 : 0.3)
     }
 
     /// `note`: dazu das Notizfeld mit einem Beispieltext, wie nach einem Klick auf die Anzeige – unter der Notch, über der Blase.
     private static func overlay(_ state: OverlayModel.State, style: OverlayStyle, backdrop: Bool,
-                                hovering: Bool = false, note: Bool = false) -> NSBitmapImageRep? {
+                                hovering: Bool = false, note: Bool = false, live: LiveText = LiveText()) -> NSBitmapImageRep? {
+        let model = overlayModel(style)
+        model.startedAt = .now.addingTimeInterval(-8)
+        model.hovering = hovering
+        model.liveText = live
+        model.state = state
+        if state == .working { model.stopClock() }
+        let window = overlayWindow(OverlayView(model: model, overlay: nil), backdrop: backdrop)
+        if note, let hosting = window.contentView {
+            let container = NSView(frame: hosting.frame)
+            window.contentView = container
+            hosting.frame = container.bounds
+            container.addSubview(hosting)
+            container.addSubview(quickNote(below: model.geometry, in: container.frame.size))
+        }
+        return render(window, dark: true, colorfulButtons: false)
+    }
+
+    private static func overlayModel(_ style: OverlayStyle, light: Bool = true) -> OverlayModel {
         let model = OverlayModel()
-        model.geometry = NotchGeometry(NSScreen.main, style: style)
+        model.light = light
+        model.geometry = NotchGeometry(NSScreen.main, style: style, light: light)
         if !model.geometry.bubble, !model.geometry.hasNotch {
             // Ohne Notch am Bildschirm eine typische MacBook-Notch annehmen, damit das Bild stimmt.
             model.geometry.hasNotch = true
@@ -370,27 +583,20 @@ enum DevTools {
         model.meetingStart = .now.addingTimeInterval(-(12 * 60 + 34.5))
         model.meetingSources = [.microphone, .systemAudio]
         model.meetingLevels = MeetingLevels(you: 0.45, others: 0.8)
-        model.hovering = hovering
-        model.state = state
+        return model
+    }
+
+    private static func overlayWindow(_ overlay: OverlayView, backdrop: Bool) -> NSWindow {
         let view = ZStack {
             if backdrop { LinearGradient(colors: [Color(white: 0.78), Color(white: 0.58)], startPoint: .top, endPoint: .bottom) }
-            OverlayView(model: model, overlay: nil)
+            overlay
         }
         let size = NSSize(width: 700, height: 200)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.backgroundColor = .clear
         window.isOpaque = false
-        let hosting = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
-        if note {
-            let container = NSView(frame: NSRect(origin: .zero, size: size))
-            hosting.frame = container.bounds
-            container.addSubview(hosting)
-            container.addSubview(quickNote(below: model.geometry, in: size))
-            window.contentView = container
-        } else {
-            window.contentView = hosting
-        }
-        return render(window, dark: true, colorfulButtons: false)
+        window.contentView = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        return window
     }
 
     /// Das Notizfeld aus `QuickNote`, hell und mit festem Grund: Ohne Fenster dahinter bliebe das Material durchsichtig.
@@ -426,7 +632,7 @@ enum DevTools {
     /// Das Fenster liegt unsichtbar (durchsichtig, ohne Mausklicks) auf dem schärfsten Bildschirm –
     /// so entstehen Retina-Bilder, ohne dass auf dem Bildschirm etwas aufblitzt.
     private static func render(_ window: NSWindow, dark: Bool, colorfulButtons: Bool,
-                               prepare: () -> Void = {}) -> NSBitmapImageRep? {
+                               settle: TimeInterval = 0.3, prepare: () -> Void = {}) -> NSBitmapImageRep? {
         let size = window.contentView?.frame.size ?? window.frame.size
         let screen = NSScreen.screens.max { $0.backingScaleFactor < $1.backingScaleFactor } ?? NSScreen.main
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -440,7 +646,7 @@ enum DevTools {
         window.setContentSize(size)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.7))
         prepare()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: settle))
         defer { window.orderOut(nil) }
         guard let frame = window.contentView?.superview,  // Rahmen mit Titelleiste und Fensterknöpfen
               let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { return nil }
@@ -503,8 +709,12 @@ enum DevTools {
         return rep
     }
 
-    private static func save(_ rep: NSBitmapImageRep?, to path: String) {
-        guard let data = rep?.representation(using: .png, properties: [:]) else { return print("nicht gezeichnet: \(path)") }
+    private static var only: String?
+
+    /// Zeichnet erst, wenn das Bild auch gewünscht ist.
+    private static func save(_ picture: @autoclosure () -> NSBitmapImageRep?, to path: String) {
+        if let only, !(path as NSString).lastPathComponent.contains(only) { return }
+        guard let data = picture()?.representation(using: .png, properties: [:]) else { return print("nicht gezeichnet: \(path)") }
         try? data.write(to: URL(fileURLWithPath: path))
     }
 }

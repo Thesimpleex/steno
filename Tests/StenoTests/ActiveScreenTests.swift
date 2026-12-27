@@ -2,7 +2,7 @@ import XCTest
 @testable import Steno
 
 final class ActiveScreenTests: XCTestCase {
-    // Wie bei Alexander: Ultrawide als Hauptbildschirm, MacBook rechts daneben, etwas tiefer.
+    // Ultrawide als Hauptbildschirm, MacBook rechts daneben, etwas tiefer.
     private let screens = [CGRect(x: 0, y: 0, width: 3440, height: 1440), CGRect(x: 3440, y: -146, width: 1800, height: 1169)]
 
     func testWindowOnTheSecondScreen() {

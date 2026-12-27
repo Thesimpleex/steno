@@ -55,7 +55,7 @@ enum SpeechLanguage: String, CaseIterable, Identifiable {
     var note: String? {
         switch self {
         case .swissGerman: return L("Wird auf Hochdeutsch geschrieben, mit „ss“ statt „ß“.")
-        case .automatic: return L("Erkennt die Sprache bei jedem Diktat neu – etwas langsamer.")
+        case .automatic: return L("Erkennt die Sprache bei jedem Diktat neu.")
         default: return nil
         }
     }

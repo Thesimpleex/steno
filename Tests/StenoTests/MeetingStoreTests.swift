@@ -122,6 +122,20 @@ final class MeetingStoreTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(json.range(of: "\"duration\"")).lowerBound, try XCTUnwrap(json.range(of: "\"title\"")).lowerBound)
     }
 
+    /// Eine Änderung an den Personen gilt auch in Protokoll.md; ein verschwundenes Meeting entsteht dadurch nicht neu.
+    func testUpdateChangesOnlyAMeetingThatIsStillThere() throws {
+        let folder = try MeetingStore.makeFolder(for: sample.info)
+        try MeetingStore.write(sample, to: folder)
+        var changed = sample
+        changed.info.othersName = "Frau Kaya"
+        XCTAssertTrue(MeetingStore.update(changed, in: folder))
+        XCTAssertEqual(MeetingStore.read(folder), changed)
+        XCTAssertTrue(try String(contentsOf: folder.appendingPathComponent(MeetingFile.markdownName), encoding: .utf8).contains("Frau Kaya"))
+        try files.removeItem(at: folder)
+        XCTAssertFalse(MeetingStore.update(changed, in: folder))
+        XCTAssertFalse(files.fileExists(atPath: folder.path))
+    }
+
     func testWriteReplacesEarlierVersion() throws {
         let folder = try MeetingStore.makeFolder(for: sample.info)
         try MeetingStore.write(sample, to: folder)

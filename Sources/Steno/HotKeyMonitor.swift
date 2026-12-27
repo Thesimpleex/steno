@@ -24,7 +24,18 @@ final class HotKeyMonitor {
     /// Markiert Tastendrücke, die Steno selbst erzeugt (⌘V beim Einfügen) – die ignoriert der Tap.
     static let ownEventMarker: Int64 = 0x4449_4B54
 
+    /// Die zweite Taste, mit der man markierten Text per Stimme ändert.
+    enum EditKeyEvent: Equatable { case down(TimeInterval), up(TimeInterval), chord(TimeInterval) }
+
+    /// Wann zuletzt getippt oder geklickt wurde, als Systemlaufzeit. Was Steno selbst drückt, zählt nicht.
+    static var lastInput: TimeInterval {
+        get { input.withLock { $0 } }
+        set { input.withLock { $0 = newValue } }
+    }
+    private static let input = OSAllocatedUnfairLock(initialState: 0.0)
+
     var handler: ((Event) -> Void)?
+    var editKeyHandler: ((EditKeyEvent) -> Void)?
     private(set) var isRunning = false
 
     /// Während einer Aufnahme werden Esc und Return verschluckt: Esc soll nicht nebenbei einen Dialog schließen,
@@ -32,6 +43,13 @@ final class HotKeyMonitor {
     var isRecording: Bool {
         get { recording.withLock { $0 } }
         set { recording.withLock { $0 = newValue } }
+    }
+
+    /// Solange ein Text per Stimme geändert wird, bricht Esc das ab und geht nicht an die App. Return bleibt ihr, sobald
+    /// nicht mehr zugehört wird.
+    var isEditing: Bool {
+        get { editing.withLock { $0 } }
+        set { editing.withLock { $0 = newValue } }
     }
 
     /// Nur solange ein Meeting läuft, gehört ⌃⌥N Steno – sonst bleibt das Kürzel für andere Apps frei.
@@ -46,14 +64,23 @@ final class HotKeyMonitor {
         set { key.withLock { $0 = newValue } }
     }
 
+    /// nil: „Ändern per Stimme“ ist aus. Ist es dieselbe Taste wie zum Diktieren, wird diktiert.
+    var editKey: HotKey? {
+        get { secondKey.withLock { $0 } }
+        set { secondKey.withLock { $0 = newValue } }
+    }
+
     private let recording = OSAllocatedUnfairLock(initialState: false)
+    private let editing = OSAllocatedUnfairLock(initialState: false)
     private let meeting = OSAllocatedUnfairLock(initialState: false)
     private let key = OSAllocatedUnfairLock(initialState: HotKey.leftOption)
+    private let secondKey = OSAllocatedUnfairLock(initialState: HotKey?.none)
     /// Tastatur-Abgriff (darf Ereignisse verschlucken), Maus-Abgriff (hört nur mit) und der Runloop ihres Threads.
     private let taps = OSAllocatedUnfairLock(uncheckedState: (keys: CFMachPort?.none, mouse: CFMachPort?.none, loop: CFRunLoop?.none))
     // Nur auf dem Tap-Thread benutzt:
     private var holding = false
     private var heldKey = HotKey.leftOption  // zählt fürs Loslassen, auch wenn die Einstellung inzwischen wechselt
+    private var heldForEdit = false          // gehalten wird die Taste zum Ändern, nicht die zum Diktieren
     private var chorded = false
     private var shortcut = false  // kam zu einer schon gehaltenen anderen Sondertaste dazu – gar nicht beachten
     private static let escape: Int64 = 53
@@ -112,23 +139,30 @@ final class HotKeyMonitor {
         if event.getIntegerValueField(.eventSourceUserData) == Self.ownEventMarker { return false }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let now = ProcessInfo.processInfo.systemUptime
+        if [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(type) { Self.lastInput = now }
+        // Ging das Loslassen verloren, bliebe die Diktier-Taste sonst gesperrt, bis man die andere noch einmal drückt.
+        if type == .flagsChanged, holding, heldForEdit, keyCode != heldKey.keyCode, event.flags.rawValue & heldKey.flag == 0 {
+            holding = false
+            if !shortcut { report(.up(now)) }
+        }
 
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             // macOS hat den Tap kurz abgeschaltet; ob die Taste noch gedrückt ist, wissen wir nicht mehr.
             // Nur mit Freigabe wieder einschalten – sonst hielte ein toter Abgriff die Eingaben auf.
             if AXIsProcessTrusted(), let keys = taps.withLock({ $0.keys }) { CGEvent.tapEnable(tap: keys, enable: true) }
-            if holding, !shortcut { send(.up(now)) }
+            if holding, !shortcut { report(.up(now)) }
             holding = false
 
         case .flagsChanged where holding && keyCode == heldKey.keyCode:
             if event.flags.rawValue & heldKey.flag == 0 {
                 holding = false
-                if !shortcut { send(.up(now)) }
+                if !shortcut { report(.up(now)) }
             }
 
-        case .flagsChanged where !holding && keyCode == hotKey.keyCode:
-            let key = hotKey
+        case .flagsChanged where !holding && [hotKey.keyCode, editKey?.keyCode].contains(keyCode):
+            heldForEdit = keyCode != hotKey.keyCode
+            guard let key = heldForEdit ? editKey : hotKey else { break }
             let flags = event.flags.rawValue
             guard flags & key.flag != 0 else { break }
             holding = true
@@ -140,7 +174,7 @@ final class HotKeyMonitor {
                 CGEventSource.buttonState(.combinedSessionState, button: $0)
             }
             shortcut = flags & HotKey.modifierFlags & ~key.flag != 0 || fn != 0 || mouseDown
-            if !shortcut { send(.down(now)) }
+            if !shortcut { report(.down(now)) }
 
         case .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown:
             markChord(now)
@@ -160,14 +194,16 @@ final class HotKeyMonitor {
                 return true
             }
             // Return gehört während der Aufnahme dem Diktat, nicht der App darunter – und zählt nicht als Tastenkürzel.
-            if Self.returnKeys.contains(keyCode), isRecording, Self.isPlainReturn(flags, holding: holding ? heldKey : nil) {
+            // Wird die Taste zum Ändern nur als ⌘ oder ⇧ gebraucht, bleibt es ein Kürzel der App.
+            let ownKey = holding && (!heldForEdit || isEditing) ? heldKey : nil
+            if Self.returnKeys.contains(keyCode), isRecording, Self.isPlainReturn(flags, holding: ownKey) {
                 if !repeating { send(.send) }
                 return true
             }
             markChord(now)
             if keyCode == Self.escape {
                 send(.escape)
-                return isRecording
+                return isRecording || isEditing
             }
 
         default:
@@ -196,7 +232,20 @@ final class HotKeyMonitor {
     private func markChord(_ time: TimeInterval) {
         guard holding, !shortcut, !chorded else { return }
         chorded = true
-        send(.chord(time))
+        report(.chord(time))
+    }
+
+    /// Drücken und Loslassen gehen dorthin, wofür die gehaltene Taste da ist.
+    private func report(_ event: EditKeyEvent) {
+        if heldForEdit {
+            DispatchQueue.main.async { self.editKeyHandler?(event) }
+        } else {
+            switch event {
+            case .down(let time): send(.down(time))
+            case .up(let time): send(.up(time))
+            case .chord(let time): send(.chord(time))
+            }
+        }
     }
 
     private func send(_ event: Event) {
@@ -204,11 +253,12 @@ final class HotKeyMonitor {
     }
 }
 
-/// Welche Tasten im aktuellen Tastaturlayout „v“ und „n“ sind (auf Dvorak z. B. nicht die üblichen).
+/// Welche Tasten im aktuellen Tastaturlayout „v“, „n“ und „c“ sind (auf Dvorak z. B. nicht die üblichen).
 enum KeyLayout {
-    private static let cached = OSAllocatedUnfairLock(initialState: (v: CGKeyCode(9), n: CGKeyCode(45)))
+    private static let cached = OSAllocatedUnfairLock(initialState: (v: CGKeyCode(9), n: CGKeyCode(45), c: CGKeyCode(8)))
     static var v: CGKeyCode { cached.withLock { $0.v } }
     static var n: CGKeyCode { cached.withLock { $0.n } }
+    static var c: CGKeyCode { cached.withLock { $0.c } }
 
     /// Auf dem Hauptthread aufrufen – die Eingabequellen-API verlangt das.
     static func startTracking() {
@@ -219,7 +269,7 @@ enum KeyLayout {
     }
 
     private static func refresh() {
-        let codes = (v: lookUp("v", qwerty: 9) ?? 9, n: lookUp("n", qwerty: 45) ?? 45)
+        let codes = (v: lookUp("v", qwerty: 9) ?? 9, n: lookUp("n", qwerty: 45) ?? 45, c: lookUp("c", qwerty: 8) ?? 8)
         cached.withLock { $0 = codes }
     }
 

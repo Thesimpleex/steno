@@ -25,13 +25,16 @@ final class Microphone {
     }
     /// Der erste Puffer ist da, das Mikrofon hört also wirklich zu – kommt auf dem Hauptthread.
     var onListening: (() -> Void)?
-    /// Der Start im Hintergrund ist fehlgeschlagen oder das laufende Gerät ausgefallen – kommt auf dem Hauptthread.
+    /// Der Start im Hintergrund ist fehlgeschlagen, oder das Gerät ist ausgefallen und auch kein anderes liefert Ton.
+    /// Was bis dahin aufgenommen wurde, liegt noch bereit – kommt auf dem Hauptthread.
     var onFailure: ((Error) -> Void)?
 
     private let queue = DispatchQueue(label: "steno.microphone", qos: .userInitiated)
     private var session: AVCaptureSession?  // nur auf `queue`: das laufende Gerät
     private var tap: Tap?                   // nur auf `queue`: hält den Empfänger der Puffer am Leben
     private var opened = 0                  // nur auf `queue`
+    private var runningSince: TimeInterval = 0  // nur auf `queue`: seit wann `session` läuft
+    private var startAllowance: TimeInterval = 0  // nur auf `queue`: so lange darf `session` bis zum ersten Ton brauchen
     private var observers: [NSObjectProtocol] = []  // nur auf `queue`: Ausfälle der laufenden Session
 
     private var capture = Capture()
@@ -42,6 +45,7 @@ final class Microphone {
     static var authorized: Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
 
     /// Für Diktate: startet auf der eigenen Queue. Ob es geklappt hat, melden `onListening` und `onFailure`.
+    /// Fällt das Gerät danach aus (AirPods weg, Stecker gezogen), nimmt das nächste weiter auf.
     func startInBackground() {
         let id = lock.withLock { capture.request() }
         queue.async {
@@ -49,11 +53,16 @@ final class Microphone {
                 // Die Abfrage der Freigabe dauert jedes Mal einige Millisekunden, deshalb hier statt auf dem Hauptthread.
                 guard Self.authorized else { throw Failure.notAllowed }
                 try self.open(for: id)
+                self.watch(id)
             } catch {
-                DispatchQueue.main.async {
-                    if self.lock.withLock({ self.capture.isWanted(id) }) { self.onFailure?(error) }
-                }
+                self.fail(id, error)
             }
+        }
+    }
+
+    private func fail(_ id: Int, _ error: Error) {
+        DispatchQueue.main.async {
+            if self.lock.withLock({ self.capture.isWanted(id) }) { self.onFailure?(error) }
         }
     }
 
@@ -65,6 +74,11 @@ final class Microphone {
     /// Was bisher aufgenommen wurde, ohne die Aufnahme zu beenden.
     func snapshot() -> [Float] {
         lock.withLock { capture.samples }
+    }
+
+    /// In der laufenden Aufnahme fehlt ein Stück: Das Gerät ist gerade ausgefallen oder war es eine Weile.
+    var isIncomplete: Bool {
+        lock.withLock { capture.isIncomplete() }
     }
 
     /// Beendet die Aufnahme und liefert, was bis hierher kam. Das Gerät hält danach im Hintergrund an und wird freigegeben.
@@ -85,11 +99,12 @@ final class Microphone {
 
     /// Öffnet und startet das Gerät für Aufnahme `id`. Ist sie schon beendet, bevor die Queue hierher kommt
     /// (⌥L & Co. meist), wird das Gerät gar nicht erst angefasst. Ein langsames Kürzel kann es aber kurz öffnen –
-    /// ist das gewählte Gerät Bluetooth (zugeklappt, kein eingebautes), schaltet der Kopfhörer dabei kurz ins Headset. Nur auf `queue`.
-    private func open(for id: Int?) throws {
+    /// ist das gewählte Gerät Bluetooth (zugeklappt, kein eingebautes), schaltet der Kopfhörer dabei kurz ins Headset.
+    /// `again`: Das vorige Gerät ist ausgefallen; was es aufgenommen hat, bleibt. Nur auf `queue`.
+    private func open(for id: Int?, again: Bool = false) throws {
         opened += 1
         let number = opened
-        guard lock.withLock({ capture.begin(id, session: number) }) else { return }
+        guard lock.withLock({ capture.begin(id, session: number, again: again) }) else { return }
         close()
         guard let device = Self.chosenDevice() else { throw Failure.noInput }
         let session = AVCaptureSession()
@@ -108,18 +123,78 @@ final class Microphone {
         guard session.isRunning else { throw Failure.noInput }
         self.session = session
         self.tap = tap
-        // Fällt das Gerät mitten in der Aufnahme aus (abgezogen, von anderer App belegt), kommen einfach keine
-        // Puffer mehr – ohne Meldung bliebe die Aufnahme stumm stehen.
-        observers = [AVCaptureSession.runtimeErrorNotification, AVCaptureSession.wasInterruptedNotification].map { name in
-            NotificationCenter.default.addObserver(forName: name, object: session, queue: nil) { [weak self] note in
-                let error = note.userInfo?[AVCaptureSessionErrorKey] as? Error ?? Failure.noInput
-                DispatchQueue.main.async {
-                    guard let self, self.lock.withLock({ self.capture.isLive(number) }) else { return }
-                    self.onFailure?(error)
-                }
-            }
+        runningSince = Self.uptime
+        // Bluetooth braucht manchmal Sekunden bis zum ersten Ton. Als Ersatz mitten in der Aufnahme zählt jede davon.
+        startAllowance = again && !Self.isBluetooth(UInt32(bitPattern: device.transportType)) ? 2 : 5
+        guard let id else { return }  // ein Meeting startet seine Quellen selbst neu
+        // Fällt das Gerät mitten in der Aufnahme aus (abgezogen, von anderer App belegt), gleich weitermachen statt zu
+        // warten, bis auffällt, dass keine Puffer mehr kommen.
+        let lost = { [weak self] in
+            guard let self else { return }
+            self.queue.async { self.deviceLost(number, for: id) }
+        }
+        let center = NotificationCenter.default
+        observers = [AVCaptureSession.runtimeErrorNotification, AVCaptureSession.wasInterruptedNotification,
+                     AVCaptureSession.didStopRunningNotification].map { name in
+            center.addObserver(forName: name, object: session, queue: nil) { _ in lost() }
+        }
+        let uid = device.uniqueID
+        observers.append(center.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: nil) { note in
+            if (note.object as? AVCaptureDevice)?.uniqueID == uid { lost() }
+        })
+    }
+
+    // MARK: Ausfälle
+
+    /// Nur auf `queue`.
+    private func deviceLost(_ number: Int, for id: Int) {
+        guard lock.withLock({ capture.isLive(number) }) else { return }  // schon ersetzt oder die Aufnahme ist vorbei
+        close()
+        _ = keepListening(id)
+    }
+
+    /// Nicht jeder Ausfall meldet sich – manchmal kommen einfach keine Puffer mehr. Deshalb nachsehen, solange die
+    /// Aufnahme läuft. Nur auf `queue`.
+    private func watch(_ id: Int) {
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.keepListening(id) else { return }
+            self.watch(id)
         }
     }
+
+    /// Kommt kein Ton mehr, das Gerät neu wählen und öffnen; hilft auch das nicht, aufgeben.
+    /// false: Hier gibt es nichts mehr zu beobachten. Nur auf `queue`.
+    private func keepListening(_ id: Int) -> Bool {
+        let now = Self.uptime
+        let state = lock.withLock { (wanted: capture.isWanted(id), quietSince: capture.quietSince, delivers: capture.delivers) }
+        guard state.wanted else { return false }
+        switch Self.nextStep(quiet: now - state.quietSince, running: session == nil ? nil : now - runningSince,
+                             allowance: state.delivers ? 2 : startAllowance) {
+        case .wait: break
+        // Klappt es nicht – kurz nach dem Abziehen kennt macOS das neue Standard-Mikrofon oft noch nicht –,
+        // kommt beim nächsten Nachsehen der nächste Versuch.
+        case .reopen: try? open(for: id, again: true)
+        case .giveUp:
+            fail(id, Failure.noInput)
+            return false
+        }
+        return true
+    }
+
+    enum Step { case wait, reopen, giveUp }
+
+    /// - quiet: Sekunden seit dem letzten Puffer, vor dem ersten seit dem Start der Aufnahme
+    /// - running: Sekunden, seit das Gerät läuft; nil, wenn es ausgefallen ist oder sich nicht öffnen ließ
+    /// - allowance: so lange darf es still sein
+    static func nextStep(quiet: TimeInterval, running: TimeInterval?, allowance: TimeInterval) -> Step {
+        if let running, min(quiet, running) < allowance { return .wait }
+        return quiet < 7 ? .reopen : .giveUp
+    }
+
+    /// Steht im Ruhezustand still – sonst sähe das Aufwachen wie ein Ausfall aus.
+    private static var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    // MARK: Geräte und Puffer
 
     /// Welches Mikrofon: Ist das Standard-Mikrofon ein Bluetooth-Headset (AirPods), das eingebaute – sonst fällt
     /// der Kopfhörer beim Musikhören in den schlechten Headset-Modus. Bei zugeklapptem MacBook ist das eingebaute
@@ -130,11 +205,15 @@ final class Microphone {
         defaultIsBluetooth && !lidClosed && builtInAvailable ? .builtIn : .systemDefault
     }
 
+    private static func isBluetooth(_ transportType: UInt32) -> Bool {
+        [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(transportType)
+    }
+
     /// Das Gerät zur Wahl. Nur Geräte, die hier herauskommen, werden überhaupt geöffnet.
     private static func chosenDevice() -> AVCaptureDevice? {
         let standard = defaultInput()
         let builtIn = builtInMicrophone()
-        let isBluetooth = standard.map { [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(transportType($0)) }
+        let isBluetooth = standard.map { Self.isBluetooth(transportType($0)) }
         switch choose(defaultIsBluetooth: isBluetooth ?? false, lidClosed: lidClosed, builtInAvailable: builtIn != nil) {
         case .builtIn:
             return builtIn.flatMap(uid).flatMap(AVCaptureDevice.init(uniqueID:))
@@ -148,7 +227,7 @@ final class Microphone {
         // Erst schauen, ob der Puffer noch dazugehört – Umrechnen kostet mehr als der Blick unter `lock`.
         guard lock.withLock({ capture.isLive(number) }) else { return }
         let converted = Self.convert(buffer, with: converter)
-        guard let first = lock.withLock({ capture.receive(converted, from: number) }) else { return }
+        guard let first = lock.withLock({ capture.receive(converted, from: number, at: Self.uptime) }) else { return }
         if first {
             DispatchQueue.main.async {
                 if self.lock.withLock({ self.capture.isLive(number) }) { self.onListening?() }
@@ -282,6 +361,13 @@ final class Microphone {
         private var wanted = 0  // die Aufnahme, die laufen soll; 0: keine
         private var live = 0    // die Session, deren Puffer zählen; 0: keine
         private var heard = false
+        private var gap = false  // das Gerät hat gewechselt, dazwischen fehlt ein Stück
+        /// Wann zuletzt Ton kam; vor dem ersten Puffer der Start der Aufnahme.
+        private(set) var quietSince: TimeInterval = 0
+        /// Die laufende Session hat schon Ton geliefert.
+        private(set) var delivers = false
+        private var hole = false  // zwischen zwei Puffern lag so viel Zeit, dass Wörter fehlen können
+        private static let audibleGap: TimeInterval = 1
 
         /// Hauptthread: Eine neue Aufnahme soll starten.
         mutating func request() -> Int {
@@ -290,20 +376,36 @@ final class Microphone {
             return requested
         }
 
-        /// Queue: Session `session` startet für Aufnahme `id` – ohne `id` in jedem Fall.
-        /// false: Die Aufnahme ist inzwischen schon wieder beendet.
-        mutating func begin(_ id: Int?, session: Int) -> Bool {
+        /// Queue: Session `session` startet für Aufnahme `id` – ohne `id` in jedem Fall. `again`: Sie löst eine
+        /// ausgefallene ab, die Aufnahme geht weiter. false: Die Aufnahme ist inzwischen schon wieder beendet.
+        mutating func begin(_ id: Int?, session: Int, again: Bool = false, at time: TimeInterval = Microphone.uptime) -> Bool {
             guard id == nil || id == wanted else { return false }
             live = session
-            heard = false
-            samples.removeAll(keepingCapacity: true)
+            delivers = false
+            gap = again
+            if !again {
+                heard = false
+                hole = false
+                quietSince = time
+                samples.removeAll(keepingCapacity: true)
+            }
             return true
         }
 
         /// Audio-Thread: nil, wenn der Puffer nicht (mehr) dazugehört, sonst ob es der erste ist.
-        mutating func receive(_ new: [Float]?, from session: Int) -> Bool? {
+        mutating func receive(_ new: [Float]?, from session: Int, at time: TimeInterval = Microphone.uptime) -> Bool? {
             guard session == live else { return nil }
-            if keeping, let new { samples.append(contentsOf: new) }
+            if let new {
+                hole = isIncomplete(at: time)
+                quietSince = time
+                delivers = true
+                if keeping {
+                    // Eine kurze Pause, damit Whisper die Wörter vor und nach dem Wechsel nicht zusammenzieht.
+                    if gap, !samples.isEmpty { samples.append(contentsOf: repeatElement(0, count: 4_000)) }
+                    samples.append(contentsOf: new)
+                }
+                gap = false
+            }
             defer { heard = true }
             return !heard
         }
@@ -314,6 +416,11 @@ final class Microphone {
             live = 0
             defer { samples = [] }
             return samples
+        }
+
+        /// Vor dem ersten Ton fehlt nichts: Der Startton sagt, ab wann zugehört wird.
+        func isIncomplete(at time: TimeInterval = Microphone.uptime) -> Bool {
+            hole || (!samples.isEmpty && time - quietSince > Self.audibleGap)
         }
 
         func isWanted(_ id: Int) -> Bool { id == wanted }

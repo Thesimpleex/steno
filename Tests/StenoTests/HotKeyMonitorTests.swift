@@ -168,6 +168,107 @@ final class HotKeyMonitorTests: XCTestCase {
         }
     }
 
+    // MARK: Die zweite Taste, zum Ändern per Stimme
+
+    func testTheEditKeyReportsSeparately() {
+        var edits: [String] = []
+        monitor.editKeyHandler = { event in
+            switch event {
+            case .down: edits.append("down")
+            case .up: edits.append("up")
+            case .chord: edits.append("chord")
+            }
+        }
+        monitor.hotKey = .leftOption
+        flags(HotKey.rightOption.keyCode, down(.rightOption))
+        flags(HotKey.rightOption.keyCode, 0)
+        XCTAssertEqual(drain(), [])
+        XCTAssertEqual(edits, [], "ausgeschaltet")
+
+        monitor.editKey = .rightOption
+        flags(HotKey.rightOption.keyCode, down(.rightOption))
+        flags(HotKey.rightOption.keyCode, 0)
+        flags(HotKey.rightOption.keyCode, down(.rightOption))
+        press(0, down(.rightOption))
+        flags(HotKey.rightOption.keyCode, 0)
+        XCTAssertEqual(drain(), [], "das Diktat merkt davon nichts")
+        XCTAssertEqual(edits, ["down", "up", "down", "chord", "up"])
+
+        edits = []
+        flags(HotKey.leftOption.keyCode, down(.leftOption))
+        flags(HotKey.leftOption.keyCode, 0)
+        XCTAssertEqual(drain(), ["down", "up"])
+        XCTAssertEqual(edits, [])
+    }
+
+    /// Beide zusammen: Es zählt nur die zuerst gedrückte.
+    func testBothKeysTogether() {
+        var edits = 0
+        monitor.editKeyHandler = { _ in edits += 1 }
+        monitor.hotKey = .leftOption
+        monitor.editKey = .rightOption
+        flags(HotKey.leftOption.keyCode, down(.leftOption))
+        flags(HotKey.rightOption.keyCode, down(.leftOption) | down(.rightOption))
+        flags(HotKey.rightOption.keyCode, down(.leftOption))
+        flags(HotKey.leftOption.keyCode, 0)
+        XCTAssertEqual(drain(), ["down", "chord", "up"])
+        XCTAssertEqual(edits, 0)
+    }
+
+    func testTheDictationKeyWinsIfBothAreTheSame() {
+        monitor.hotKey = .rightOption
+        monitor.editKey = .rightOption
+        flags(HotKey.rightOption.keyCode, down(.rightOption))
+        flags(HotKey.rightOption.keyCode, 0)
+        XCTAssertEqual(drain(), ["down", "up"])
+    }
+
+    /// Verschluckt macOS das Loslassen der einen Taste, geht die andere trotzdem sofort wieder.
+    func testALostReleaseOfTheEditKeyDoesNotBlockDictation() {
+        var edits: [String] = []
+        monitor.editKeyHandler = { event in
+            if case .up = event { edits.append("up") }
+        }
+        monitor.hotKey = .leftOption
+        monitor.editKey = .rightCommand
+        flags(HotKey.rightCommand.keyCode, down(.rightCommand))
+        flags(HotKey.leftOption.keyCode, down(.leftOption))
+        flags(HotKey.leftOption.keyCode, 0)
+        XCTAssertEqual(drain(), ["down", "up"])
+        XCTAssertEqual(edits, ["up"])
+    }
+
+    func testRemembersTheLastInput() {
+        HotKeyMonitor.lastInput = 0
+        flags(HotKey.leftOption.keyCode, down(.leftOption))
+        XCTAssertEqual(HotKeyMonitor.lastInput, 0, "Sondertasten verändern nichts")
+        press(0, 0)
+        XCTAssertGreaterThan(HotKeyMonitor.lastInput, 0)
+        HotKeyMonitor.lastInput = 0
+        _ = drain()
+    }
+
+    func testEscapeBelongsToTheEdit() {
+        XCTAssertFalse(press(53, 0))
+        monitor.isEditing = true
+        XCTAssertTrue(press(53, 0))
+        XCTAssertFalse(press(36, 0), "Return geht weiter an die App")
+        XCTAssertEqual(drain(), ["esc", "esc"])
+    }
+
+    /// Freihändig diktiert und dabei ⌘↩ oder ⇧↩ mit der Taste gedrückt, die sonst Text ändert: Das gehört der App.
+    func testReturnWithTheEditKeyIsAShortcut() {
+        monitor.hotKey = .rightOption
+        monitor.isRecording = true
+        for key in [HotKey.rightCommand, .rightShift] {
+            monitor.editKey = key
+            flags(key.keyCode, down(key))
+            XCTAssertFalse(press(36, down(key)))
+            flags(key.keyCode, 0)
+            XCTAssertFalse(drain().contains { $0.contains("send") })
+        }
+    }
+
     // MARK: Hilfen
 
     /// Flags, die macOS beim Drücken der Taste mitschickt: das Bit der Taste selbst und das Sammel-Bit.

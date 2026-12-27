@@ -15,86 +15,79 @@ struct SettingsPage: View {
         PageScroll {
             PageHeader(title: L("Einstellungen"), subtitle: L("Alles bleibt auf diesem Mac."))
 
-            TitledGroup(title: L("Sprache")) {
-                Row(title: L("Diktiersprache"), detail: state.language.note) {
+            TitledGroup(title: L("Diktieren")) {
+                Row(title: L("Diktiersprache"), detail: languageNote) {
                     PillPicker(title: L("Diktiersprache"), selection: $state.language,
                                options: SpeechLanguage.allCases.map { ($0, "\($0.flag)  \($0.name)") })
                 }
-                .card(padding: 0)
+                RowDivider()
+                HotKeyPicker(selection: $state.hotKey)
+                RowDivider()
+                toggle(L("Text automatisch einfügen"), L("Aus: Der Text landet nur in der Zwischenablage."), $state.autoInsert)
+                RowDivider()
+                PolishToggle()
+                RowDivider()
+                toggle(L("Musik beim Diktieren pausieren"), L("Spotify und Apple Music"), $state.pauseMusic)
+                RowDivider()
+                toggle(L("Töne beim Starten und Beenden"), nil, $state.sounds)
             }
 
-            TitledGroup(title: L("Taste")) {
-                HotKeyPicker(selection: $state.hotKey)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .card(padding: 0)
-                if let note = state.hotKey.note { Footnote(note) }
-            }
+            VoiceSettings(state: state)
 
             TitledGroup(title: L("Anzeige beim Diktieren")) {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 12) {
+                Button(L("Vorschau"), action: state.previewOverlay).buttonStyle(.pill)
+            } content: {
+                toggle(L("Text beim Sprechen mitlesen"), L("Was fest steht, ist kräftig; die letzten Wörter können sich noch ändern."), $state.liveText)
+                RowDivider()
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 14) {
                         ForEach(OverlayStyle.allCases) { style in
-                            OverlayTile(style: style, selected: state.overlayStyle == style) { state.overlayStyle = style }
+                            OverlayTile(style: style, light: state.overlayTone.isLight, selected: state.overlayStyle == style) { state.overlayStyle = style }
                         }
                     }
-                    HStack(spacing: 12) {
-                        Text(state.overlayStyle.detail).font(.system(size: 12)).foregroundStyle(.secondary)
-                        Spacer(minLength: 12)
-                        Button(L("Vorschau"), action: state.previewOverlay).buttonStyle(.pill)
-                    }
+                    Footnote(state.overlayStyle.detail)
                 }
-                .card(padding: 16)
+                .padding(.vertical, 16)
+                RowDivider()
+                Row(title: L("Aufnahmeanzeige")) {
+                    PillPicker(title: L("Aufnahmeanzeige"), selection: $state.overlayTone, options: OverlayTone.allCases.map { ($0, $0.name) })
+                }
             }
 
             TitledGroup(title: L("Sprachmodell")) {
-                VStack(spacing: 0) {
-                    ForEach(Array(ModelCatalog.all.enumerated()), id: \.element.id) { index, model in
-                        if index > 0 { RowDivider(inset: 48) }
-                        modelRow(model)
-                    }
-                    RowDivider(inset: 48)
-                    customModelRow
+                ForEach(ModelCatalog.all) { model in
+                    modelRow(model)
+                    RowDivider(inset: 28)
                 }
-                .card(padding: 0)
+                customModelRow
+                RowDivider()
                 Link(destination: ModelCatalog.browseURL) {
-                    Label(L("Alle Whisper-Modelle auf Hugging Face ansehen"), systemImage: "arrow.up.right")
-                        .foregroundStyle(Theme.accentText)
+                    HStack(spacing: 5) {
+                        Text(L("Alle Whisper-Modelle auf Hugging Face ansehen"))
+                        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold)).accessibilityHidden(true)
+                    }
                 }
-                .font(.system(size: 12, weight: .medium))
-                .padding(.horizontal, 4)
-            }
-
-            TitledGroup(title: L("Verhalten")) {
-                VStack(spacing: 0) {
-                    toggle(L("Text automatisch einfügen"), L("Aus: Der Text landet nur in der Zwischenablage."), $state.autoInsert)
-                    RowDivider()
-                    toggle(L("Töne beim Starten und Beenden"), nil, $state.sounds)
-                    RowDivider()
-                    toggle(L("Musik beim Diktieren pausieren"), L("Spotify und Apple Music"), $state.pauseMusic)
-                    RowDivider()
-                    toggle(L("Beim Anmelden öffnen"), nil, Binding(get: { state.autostart }, set: { state.setAutostart($0) }))
-                }
-                .card(padding: 0)
+                .buttonStyle(.pill(.plain))
+                .padding(.leading, -12)
+                .padding(.top, 7)
             }
 
             TitledGroup(title: L("Verlauf")) {
-                VStack(spacing: 0) {
-                    Row(title: L("Diktate aufbewahren")) {
-                        PillPicker(title: L("Diktate aufbewahren"), selection: retention,
-                                   options: [0, 1, 7, 30].map { ($0, retentionLabel($0)) })
-                    }
-                    RowDivider()
-                    Row(title: L("Gespeichert: %lld", history.entries.count)) {
-                        Button(L("Verlauf jetzt löschen"), role: .destructive) { confirmClear = true }
-                            .buttonStyle(.pill(.destructive))
-                            .disabled(history.entries.isEmpty)
-                    }
+                Row(title: L("Diktate aufbewahren")) {
+                    PillPicker(title: L("Diktate aufbewahren"), selection: retention,
+                               options: [0, 1, 7, 30].map { ($0, retentionLabel($0)) })
                 }
-                .card(padding: 0)
+                RowDivider()
+                Row(title: L("Gespeichert: %lld", history.entries.count)) {
+                    Button(L("Verlauf jetzt löschen"), role: .destructive) { confirmClear = true }
+                        .buttonStyle(.pill(.destructive))
+                        .disabled(history.entries.isEmpty)
+                }
             }
 
             TitledGroup(title: L("Meetings")) {
+                SpeakerSettings()
+                RowDivider()
                 Row(title: L("Speicherort"), detail: meetingFolder) {
                     Button(L("Ändern …")) {
                         if MeetingFolder.choose() { meetingFolder = MeetingFolder.displayPath }
@@ -102,18 +95,25 @@ struct SettingsPage: View {
                     .buttonStyle(.pill)
                     Button(L("Im Finder zeigen"), action: MeetingFolder.reveal).buttonStyle(.pill)
                 }
-                .card(padding: 0)
+                RowDivider()
                 Footnote(L("Jedes Meeting liegt in einem eigenen Ordner mit Protokoll und Bildern. Der Ton wird nie gespeichert."))
+                    .padding(.top, 12)
             }
 
             TitledGroup(title: L("Über Steno")) {
+                toggle(L("Beim Anmelden öffnen"), nil, Binding(get: { state.autostart }, set: { state.setAutostart($0) }))
+                RowDivider()
+                toggle(L("Durchscheinend"), L("Der Schreibtisch schimmert durch Fenster und Aufnahmeanzeige."), $state.translucent)
+                RowDivider()
                 Row(title: L("Version %@", Self.version), detail: L("Freie Software unter der MIT-Lizenz.")) {
                     Link(destination: Self.project) {
-                        Label(L("Quellcode auf GitHub"), systemImage: "arrow.up.right")
+                        HStack(spacing: 5) {
+                            Text(L("Quellcode auf GitHub"))
+                            Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold)).accessibilityHidden(true)
+                        }
                     }
                     .buttonStyle(.pill)
                 }
-                .card(padding: 0)
             }
         }
         .confirmationDialog(L("Den ganzen Verlauf löschen?"), isPresented: $confirmClear) {
@@ -137,64 +137,65 @@ struct SettingsPage: View {
 
     private func toggle(_ title: String, _ detail: String?, _ isOn: Binding<Bool>) -> some View {
         Row(title: title, detail: detail) {
-            Toggle(title, isOn: isOn).toggleStyle(.switch).labelsHidden().controlSize(.small)
+            Toggle(title, isOn: isOn).toggleStyle(.ink)
         }
+    }
+
+    /// Wer Schweizerdeutsch wählt, soll das passende Modell finden, ohne danach zu suchen.
+    private var languageNote: String? {
+        guard models.active == ModelCatalog.recommended(for: .german).file, state.language != .automatic else { return state.language.note }
+        return state.language == .swissGerman ? L("Dafür ist Whisper Large v3 Turbo genauer – unten bei „Sprachmodell“.")
+            : L("Parakeet erkennt die Sprache selbst. Deine Wahl hilft bei sehr kurzen Antworten.")
     }
 
     // MARK: Modelle
 
-    private func modelRow(_ model: WhisperModel) -> some View {
+    /// Das benutzte Modell trägt ein Häkchen. Keine Auswahlkreise: Wechseln geht über den Knopf rechts, und bei einem
+    /// Modell, das noch fehlt, beginnt damit ein großer Download.
+    private func modelRow(_ model: SpeechModel) -> some View {
         let selected = models.active == model.file
         let installed = models.installed.contains(model.file)
-        return HStack(spacing: 12) {
-            radio(selected)
+        return HStack(spacing: 8) {
+            check(selected)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(model.name).font(.system(size: 13.5, weight: .medium))
-                    if model == ModelCatalog.recommended {
-                        Text(L("Empfohlen"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Theme.accent.opacity(0.12), in: Capsule())
-                            .foregroundStyle(Theme.accentText)
+                HStack(spacing: 7) {
+                    Text(model.name).font(.rowTitle)
+                    if model == ModelCatalog.recommended(for: state.language) {
+                        Text(L("Empfohlen")).font(.detail).foregroundStyle(Theme.quiet)
                     }
                 }
                 Text("\(model.summary) · \(ByteCountFormatter.string(fromByteCount: model.bytes, countStyle: .file))")
-                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .font(.detail).foregroundStyle(Theme.quiet)
                 if case .failed(let failed, let reason) = models.download, failed == model {
-                    Text(reason).font(.system(size: 11.5)).foregroundStyle(Theme.accentText).fixedSize(horizontal: false, vertical: true)
+                    Text(reason).font(.detail).foregroundStyle(Theme.accentText).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 12)
             modelActions(model, selected: selected, installed: installed)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .frame(minHeight: 32)
+        .padding(.vertical, 9)
     }
 
     @ViewBuilder
-    private func modelActions(_ model: WhisperModel, selected: Bool, installed: Bool) -> some View {
+    private func modelActions(_ model: SpeechModel, selected: Bool, installed: Bool) -> some View {
         switch models.download {
         case .loading(let m, let received) where m == model:
-            ProgressView(value: Double(received), total: Double(model.bytes)).frame(width: 100)
+            ProgressView(value: Double(received), total: Double(model.bytes)).tint(Theme.ink).frame(width: 100)
             cancelButton
         case .checking(let m) where m == model:
             ProgressView().controlSize(.small)
-            Text(L("Wird geprüft …")).font(.system(size: 12)).foregroundStyle(.secondary)
+            Text(L("Wird geprüft …")).font(.detail).foregroundStyle(Theme.quiet)
         case .failed(let m, _) where m == model:
             Button(L("Erneut versuchen")) { models.retryNow() }.buttonStyle(.pill)
             cancelButton
         default:
             if installed {
                 if selected {
-                    Text(L("In Benutzung")).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                    Text(L("In Benutzung")).font(.detail).foregroundStyle(Theme.quiet).padding(.trailing, 12)
                 } else {
                     Button(L("Benutzen")) { models.select(model) }.buttonStyle(.pill)
-                    Button { models.delete(model) } label: { Image(systemName: "trash").font(.system(size: 11.5)) }
-                        .buttonStyle(.pill)
-                        .help(L("Löschen"))
-                        .accessibilityLabel(L("Löschen"))
+                    IconButton(symbol: "trash", name: L("Löschen")) { models.delete(model) }
                 }
             } else {
                 Button(L("Laden und benutzen")) { models.select(model) }
@@ -205,63 +206,68 @@ struct SettingsPage: View {
     }
 
     private var cancelButton: some View {
-        Button { models.cancelDownload() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
-            .buttonStyle(.pill)
-            .help(L("Abbrechen"))
-            .accessibilityLabel(L("Abbrechen"))
+        IconButton(symbol: "xmark", name: L("Abbrechen")) { models.cancelDownload() }
     }
 
     private var customModelRow: some View {
-        let selected = models.active?.hasPrefix("/") == true
-        return HStack(spacing: 12) {
-            radio(selected)
+        HStack(spacing: 8) {
+            check(models.active?.hasPrefix("/") == true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(L("Eigenes Modell")).font(.system(size: 13.5, weight: .medium))
+                Text(L("Eigenes Modell")).font(.rowTitle)
                 Text(models.customPath ?? L("Eine ggml-Datei von whisper.cpp, z. B. von Hugging Face."))
-                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    .font(.detail).foregroundStyle(Theme.quiet).lineLimit(1).truncationMode(.middle)
                 if let problem = models.problem {
-                    Text(problem).font(.system(size: 11.5)).foregroundStyle(Theme.accentText)
+                    Text(problem).font(.detail).foregroundStyle(Theme.accentText)
                 }
             }
             Spacer(minLength: 12)
             Button(L("Datei wählen …")) { models.chooseCustomFile() }.buttonStyle(.pill)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .frame(minHeight: 32)
+        .padding(.vertical, 9)
     }
 
-    private func radio(_ selected: Bool) -> some View {
-        ZStack {
-            Circle().strokeBorder(selected ? Theme.accent : Color.secondary.opacity(0.45), lineWidth: 1.5)
-            if selected { Circle().fill(Theme.accent).padding(4.5) }
-        }
-        .frame(width: 18, height: 18)
-        .frame(width: 20)
+    private func check(_ selected: Bool) -> some View {
+        Image(systemName: "checkmark")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(Theme.ink)
+            .opacity(selected ? 1 : 0)
+            .frame(width: 20, alignment: .leading)
+            .accessibilityHidden(true)
     }
 }
 
 /// Auswahlkachel mit kleiner Bildschirm-Skizze.
 private struct OverlayTile: View {
     let style: OverlayStyle
+    let light: Bool
     let selected: Bool
     let action: () -> Void
 
+    @State private var hovering = false
+
     var body: some View {
+        let frame = RoundedRectangle(cornerRadius: 11, style: .continuous)
         Button(action: action) {
-            VStack(spacing: 8) {
-                ScreenSketch(style: style)
-                    .frame(height: 76)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            VStack(alignment: .leading, spacing: 8) {
+                ScreenSketch(style: style, light: light)
+                    .frame(height: 84)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .padding(3)
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(selected ? Theme.accent : Theme.hairline, lineWidth: selected ? 2 : 1))
-                Text(style.name)
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? Color.primary : .secondary)
+                    .overlay(frame.strokeBorder(selected ? Theme.ink : hovering ? Theme.track : Theme.hairline, lineWidth: selected ? 2 : 1))
+                HStack(spacing: 5) {
+                    Text(style.name)
+                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? Theme.ink : Theme.quiet)
+                    if selected { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.ink) }
+                }
             }
             .contentShape(Rectangle())
+            .contentShape(.focusEffect, frame)
         }
         .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel(style.name)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .frame(maxWidth: .infinity)
     }
@@ -270,25 +276,30 @@ private struct OverlayTile: View {
 /// Angedeuteter Bildschirm: Menüleiste, Dock und die Anzeige an der Notch oder als Blase.
 private struct ScreenSketch: View {
     let style: OverlayStyle
+    let light: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let dark = colorScheme == .dark
         ZStack {
-            LinearGradient(colors: [Color(red: 0.58, green: 0.70, blue: 0.88), Color(red: 0.95, green: 0.76, blue: 0.68)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            LinearGradient(colors: dark ? [Color(red: 0.36, green: 0.35, blue: 0.335), Color(red: 0.27, green: 0.26, blue: 0.25)]
+                                        : [Color(red: 0.80, green: 0.78, blue: 0.75), Color(red: 0.66, green: 0.64, blue: 0.61)],
+                           startPoint: .top, endPoint: .bottom)
             VStack(spacing: 0) {
-                Rectangle().fill(.white.opacity(0.5)).frame(height: 7)
+                Rectangle().fill(.white.opacity(dark ? 0.16 : 0.5)).frame(height: 7)
                 Spacer()
-                RoundedRectangle(cornerRadius: 3, style: .continuous).fill(.white.opacity(0.45)).frame(width: 64, height: 9)
+                RoundedRectangle(cornerRadius: 3, style: .continuous).fill(.white.opacity(dark ? 0.16 : 0.45)).frame(width: 64, height: 9)
                     .padding(.bottom, 4)
             }
             VStack(spacing: 0) {
                 if style != .bubble {
-                    pill(width: 50, height: 11, radius: 4)
-                        .opacity(style == .automatic ? 0.9 : 1)
+                    // Hell schwebt sie unter der Kamera, dunkel wächst sie aus ihr heraus.
+                    camera(width: light ? 26 : 50, height: light ? 7 : 11)
+                    if light { pill.padding(.top, 3) }
                 }
                 Spacer()
                 if style != .notch {
-                    pill(width: 38, height: 11, radius: 5.5)
+                    pill
                         .opacity(style == .automatic ? 0.45 : 1)
                         .padding(.bottom, 17)
                 }
@@ -296,14 +307,16 @@ private struct ScreenSketch: View {
         }
     }
 
-    private func pill(width: CGFloat, height: CGFloat, radius: CGFloat) -> some View {
-        UnevenRoundedRectangle(topLeadingRadius: style == .bubble || radius > 5 ? radius : 0,
-                               bottomLeadingRadius: radius, bottomTrailingRadius: radius,
-                               topTrailingRadius: style == .bubble || radius > 5 ? radius : 0, style: .continuous)
-            .fill(.black)
+    private func camera(width: CGFloat, height: CGFloat) -> some View {
+        UnevenRoundedRectangle(bottomLeadingRadius: 4, bottomTrailingRadius: 4, style: .continuous).fill(.black)
             .frame(width: width, height: height)
-            .overlay(alignment: .leading) {
-                Circle().fill(Theme.accent).frame(width: 4, height: 4).padding(.leading, 6)
-            }
+            .overlay(alignment: .leading) { if !light { dot } }
     }
+
+    private var pill: some View {
+        Capsule().fill(light ? Color(white: 0.98) : .black).frame(width: 38, height: 11).overlay(alignment: .leading) { dot }
+            .shadow(color: .black.opacity(light ? 0.18 : 0), radius: 2, y: 1)
+    }
+
+    private var dot: some View { Circle().fill(Theme.accent).frame(width: 4, height: 4).padding(.leading, 6) }
 }

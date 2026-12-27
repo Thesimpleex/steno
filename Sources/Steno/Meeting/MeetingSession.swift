@@ -18,6 +18,8 @@ final class MeetingSession: ObservableObject {
 
     /// Die Ablage. Nur `MeetingStore` fasst Dateien an; die Tests setzen Attrappen ein.
     struct Filing {
+        /// Wirft, wenn sich in der Ablage nichts anlegen lässt.
+        var checkFolder: () throws -> Void = MeetingStore.checkRoot
         var makeFolder: (MeetingInfo) throws -> URL = MeetingStore.makeFolder(for:)
         var write: (MeetingFile, URL) throws -> Void = MeetingStore.write(_:to:)
         var saveImage: (NSImage, TimeInterval, URL) throws -> String = MeetingStore.saveImage(_:at:in:)
@@ -38,7 +40,7 @@ final class MeetingSession: ObservableObject {
     private(set) var folder: URL?
     /// Das geladene Sprachmodell; AppDelegate setzt es, so wie es `Dictation` bekommt.
     var transcriber: Transcriber? {
-        didSet { transcription = transcriber.map(Self.whisper) }
+        didSet { transcription = transcriber.map(Self.transcription) }
     }
     /// nil während eines Modellwechsels – so lange warten die Abschnitte. Die Tests setzen hier eine Attrappe ein.
     var transcription: Transcription? {
@@ -54,7 +56,11 @@ final class MeetingSession: ObservableObject {
     private let microphone: AudioSource
     private let systemAudio: AudioSource
     private let filing: Filing
+    /// Unterscheidet die Stimmen im Ton des Macs; nil, wenn das nicht gewünscht ist oder das Modell dafür fehlt.
+    private let makeTracker: () -> VoiceTracking?
     private let work = DispatchQueue(label: "steno.meeting", qos: .userInitiated)
+    /// Eigene Queue, denn das Modell braucht bis zu ein paar Sekunden zum Laden und danach je Abschnitt einen Moment.
+    private let listening = DispatchQueue(label: "steno.meeting.voices", qos: .utility)
     private let storage = DispatchQueue(label: "steno.meeting.storage", qos: .utility)
 
     private var sources: [Speaker: AudioSource] = [:]
@@ -78,6 +84,11 @@ final class MeetingSession: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var watchdog: Timer?
     private var activity: NSObjectProtocol?
+    private var roster = VoiceRoster()
+    /// Der Stand vor der letzten Änderung an den Personen.
+    @Published private var beforeEdit: (file: MeetingFile, roster: VoiceRoster)?
+    // Nur auf `listening`:
+    private var tracker: VoiceTracking?
     // Nur auf `work`:
     private var tracks: [Speaker: Track] = [:]
     private var dictating = false
@@ -94,7 +105,8 @@ final class MeetingSession: ObservableObject {
     init(state: State = .idle, info: MeetingInfo = MeetingInfo(title: "", startedAt: .now, sources: []),
          entries: [MeetingEntry] = [], levels: MeetingLevels = MeetingLevels(), folder: URL? = nil,
          microphone: AudioSource = Microphone(),
-         systemAudio: AudioSource = SystemAudio(), filing: Filing = Filing()) {
+         systemAudio: AudioSource = SystemAudio(), filing: Filing = Filing(),
+         makeTracker: @escaping () -> VoiceTracking? = { SpeakerModelStore.shared.makeTracker() }) {
         self.state = state
         self.info = info
         self.entries = entries
@@ -103,6 +115,7 @@ final class MeetingSession: ObservableObject {
         self.microphone = microphone
         self.systemAudio = systemAudio
         self.filing = filing
+        self.makeTracker = makeTracker
         origin = Self.clock() - Date.now.timeIntervalSince(info.startedAt)  // eine Notiz in der Vorschau passt zur Startzeit
         hook(microphone, as: .you)
         hook(systemAudio, as: .others)
@@ -163,6 +176,9 @@ final class MeetingSession: ObservableObject {
     /// keinem Meeting.
     private func begin(_ info: MeetingInfo, sources chosen: [Speaker: AudioSource], in folder: URL) {
         let now = elapsed
+        roster = VoiceRoster()
+        beforeEdit = nil
+        if chosen[.others] != nil { listen(in: folder) }
         work.sync {
             // Der Wächter misst ab jetzt, nicht ab dem Klick – das Anlaufen ist kein Aussetzer.
             tracks = chosen.mapValues { _ in Track(lastBuffer: now) }
@@ -188,6 +204,17 @@ final class MeetingSession: ObservableObject {
         activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Steno schreibt ein Meeting mit")
     }
 
+    /// Das Modell lädt, während der erste Ton schon ankommt; er wartet so lange auf derselben Queue.
+    private func listen(in folder: URL) {
+        listening.async {
+            self.tracker = self.makeTracker()
+            guard self.tracker != nil else { return }
+            DispatchQueue.main.async {
+                if self.folder == folder, self.info.people == nil { self.info.people = [] }
+            }
+        }
+    }
+
     func stop() {
         guard state == .running else { return }
         state = .finishing
@@ -196,13 +223,15 @@ final class MeetingSession: ObservableObject {
         sources.values.forEach { $0.stopCapture() }
         sources = [:]
         work.async {
-            let tails = self.flushTracks()
+            self.flushTracks()
             self.tracks = [:]
-            DispatchQueue.main.async {
-                self.levels = MeetingLevels()
-                tails.forEach(self.send)
-                self.flushed = true
-                self.finishIfDone()
+            DispatchQueue.main.async { self.levels = MeetingLevels() }
+            self.listening.async {
+                self.tracker = nil  // mit ihm verschwindet alles, was über die Stimmen bekannt war
+                DispatchQueue.main.async {
+                    self.flushed = true
+                    self.finishIfDone()
+                }
             }
         }
     }
@@ -256,10 +285,44 @@ final class MeetingSession: ObservableObject {
     }
 
     func remove(_ entry: MeetingEntry) {
-        entries.removeAll { $0.id == entry.id }
+        var file = MeetingFile(info: info, entries: entries)
+        roster.remove(entry.id, from: &file)
+        take(file)
     }
 
-    func rename(others name: String) { info.othersName = name }
+    func rename(others name: String) {
+        info.othersName = name
+        beforeEdit = nil  // sonst nähme „Rückgängig“ auch diesen Namen zurück
+    }
+
+    func editPeople(_ change: PeopleChange) {
+        let old = MeetingFile(info: info, entries: entries)
+        var new = old, changed = roster
+        changed.apply(change, to: &new)
+        guard new != old else { return }
+        beforeEdit = (old, roster)
+        roster = changed
+        take(new)
+    }
+
+    /// Nimmt die letzte Änderung an den Personen zurück; nil, wenn es keine gibt. Was inzwischen gesagt wurde, bleibt.
+    var undoPeople: (() -> Void)? {
+        guard let beforeEdit else { return nil }
+        return {
+            var file = MeetingFile(info: self.info, entries: self.entries)
+            self.roster.restore(beforeEdit.roster, beforeEdit.file, in: &file)
+            self.beforeEdit = nil
+            self.take(file)
+        }
+    }
+
+    private func take(_ file: MeetingFile) {
+        if file.info != info { info = file.info }
+        if file.entries != entries { entries = file.entries }
+        // Nach dem Ende gleich speichern: Womöglich ist das Protokoll schon zum Nachlesen offen.
+        if state == .idle { save() }
+    }
+
     func setParticipants(_ text: String) { info.participants = text }
 
     // MARK: Ton
@@ -283,7 +346,7 @@ final class MeetingSession: ObservableObject {
         work.async {
             self.dictating = on
             guard on, let tail = self.tracks[.you]?.flush() else { return }
-            DispatchQueue.main.async { self.send(Piece(speaker: .you, chunk: tail)) }
+            self.deliver([tail], from: .you)
         }
     }
 
@@ -294,12 +357,24 @@ final class MeetingSession: ObservableObject {
             track.lastBuffer = time  // das Mikrofon läuft – der Wächter soll es nicht neu starten
             return
         }
-        let recovered = track.stalls > 0
-        let chunks = track.append(samples, at: time)
-        guard recovered || !chunks.isEmpty else { return }
-        DispatchQueue.main.async {
-            if recovered { self.dismiss(Self.failure(of: speaker)) }
-            chunks.forEach { self.send(Piece(speaker: speaker, chunk: $0)) }
+        if track.stalls > 0 { DispatchQueue.main.async { self.dismiss(Self.failure(of: speaker)) } }
+        deliver(track.append(samples, at: time), hearing: samples, from: speaker)
+    }
+
+    /// Auf `work`: Abschnitte auf den Weg zu Whisper bringen. Was die Anderen sagen, wird vorher nach Stimmen geteilt;
+    /// `samples` ist deren neuer Ton.
+    private func deliver(_ cuts: [Track.Cut], hearing samples: [Float] = [], from speaker: Speaker) {
+        guard speaker == .others else {
+            if !cuts.isEmpty { DispatchQueue.main.async { cuts.forEach { self.send(Piece(speaker: speaker, chunk: $0.chunk)) } } }
+            return
+        }
+        listening.async {
+            self.tracker?.append(samples)
+            let pieces = cuts.flatMap { cut in
+                (self.tracker?.split(cut.chunk, from: cut.start) ?? [(cut.chunk, nil)])
+                    .map { Piece(speaker: speaker, chunk: $0.chunk, voice: $0.voice) }
+            }
+            if !pieces.isEmpty { DispatchQueue.main.async { pieces.forEach(self.send) } }
         }
     }
 
@@ -314,20 +389,20 @@ final class MeetingSession: ObservableObject {
     }
 
     /// Auf `work`: die angefangenen Abschnitte aller Quellen abschließen.
-    private func flushTracks() -> [Piece] {
-        tracks.compactMap { speaker, track in track.flush().map { Piece(speaker: speaker, chunk: $0) } }
+    private func flushTracks() {
+        for (speaker, track) in tracks { deliver([track.flush()].compactMap { $0 }, from: speaker) }
     }
 
-    // MARK: Whisper
+    // MARK: Umwandeln
 
-    /// Wie beim Diktat: das Wörterbuch als Hinweis für Whisper, danach die Nachbearbeitung. Diktate gehen vor.
-    private static func whisper(_ transcriber: Transcriber) -> Transcription {
+    /// Wie beim Diktat: das Wörterbuch als Hinweis für das Modell, danach die Nachbearbeitung. Diktate gehen vor.
+    static func transcription(_ transcriber: Transcriber) -> Transcription {
         { samples, completion in
             let vocabulary = DictionaryStore.shared.vocabulary
             let language = SpeechLanguage.current
-            transcriber.transcribeBackground(samples, prompt: vocabulary.whisperPrompt, language: language.whisperCode) { raw in
+            transcriber.transcribeBackground(samples, words: vocabulary.words, language: language.whisperCode) { raw in
                 TextCleanup.queue.async {
-                    completion(raw.map { TextCleanup.apply($0, vocabulary, language: language.whisperCode, swiss: language == .swissGerman) })
+                    completion(raw.map { Segments.isOnlyGaps($0) ? "" : TextCleanup.apply($0, vocabulary, language: language.whisperCode, swiss: language == .swissGerman) })
                 }
             }
         }
@@ -351,13 +426,23 @@ final class MeetingSession: ObservableObject {
         backlog -= piece.chunk.duration
         if backlog < 30 { dismiss(Self.behind) }
         if let text {
-            if !text.isEmpty { entries.addSpeech(text, by: piece.speaker, at: piece.chunk.offset) }
+            if !text.isEmpty {
+                let entry = entries.addSpeech(text, by: piece.speaker, person: person(for: piece.voice), at: piece.chunk.offset)
+                roster.note(piece.voice, in: entry)
+            }
         } else if piece.generation == generation {
             hold(piece)  // dieses Modell ist geschlossen: aufs nächste warten
         } else {
             send(piece)  // das Modell wurde gewechselt, bevor der Abschnitt dran war
         }
         finishIfDone()
+    }
+
+    private func person(for voice: Int?) -> Int? {
+        var changed = info
+        let person = roster.person(for: voice, in: &changed)
+        if changed != info { info = changed }
+        return person
     }
 
     /// Kommt lange kein Modell, gehen die ältesten Abschnitte verloren, statt den Speicher zu füllen.
@@ -516,10 +601,7 @@ final class MeetingSession: ObservableObject {
         guard state == .running, !asleep else { return }
         asleep = true
         sources.values.forEach { $0.stopCapture() }
-        work.async {
-            let tails = self.flushTracks()
-            DispatchQueue.main.async { tails.forEach(self.send) }
-        }
+        work.async { self.flushTracks() }
     }
 
     private func resumeAfterWake() {
@@ -598,6 +680,8 @@ final class MeetingSession: ObservableObject {
     private struct Piece {
         let speaker: Speaker
         let chunk: Chunker.Chunk
+        /// Wessen Stimme das war, siehe `VoiceActivity`; nil, wenn das unsicher ist oder niemand unterschieden wird.
+        var voice: Int?
         var generation = 0  // mit welchem Modell er losgeschickt wurde
     }
 
@@ -606,26 +690,42 @@ final class MeetingSession: ObservableObject {
         var lastBuffer: TimeInterval
         var stalls = 0  // Neustarts seit dem letzten Puffer
         private var chunker: Chunker?
+        private var heard = 0     // alle Samples dieser Quelle, ohne die Lücken
+        private var anchor = 0    // davon das erste des laufenden `chunker` …
+        private var begin: TimeInterval = 0  // … und wo es auf der gemeinsamen Uhr liegt
+
+        /// Ein Abschnitt, und der wievielte Sample der Quelle sein erster ist.
+        struct Cut {
+            let chunk: Chunker.Chunk
+            let start: Int
+        }
 
         init(lastBuffer: TimeInterval) { self.lastBuffer = lastBuffer }
 
         /// Der erste Puffer legt fest, wo der Ton auf der gemeinsamen Uhr liegt – ebenso jeder nach einer Lücke im
         /// Strom (Ruhezustand, Neustart der Quelle).
-        func append(_ samples: [Float], at time: TimeInterval) -> [Chunker.Chunk] {
+        func append(_ samples: [Float], at time: TimeInterval) -> [Cut] {
             lastBuffer = time
             stalls = 0
-            let begin = time - Double(samples.count) / Chunker.sampleRate
-            var chunks: [Chunker.Chunk] = []
-            if chunker == nil || begin - chunker!.position > 1 {
-                if let tail = flush() { chunks.append(tail) }
-                chunker = Chunker(offset: max(0, begin))
+            let first = time - Double(samples.count) / Chunker.sampleRate
+            var cuts: [Cut] = []
+            if chunker == nil || first - chunker!.position > 1 {
+                if let tail = flush() { cuts.append(tail) }
+                begin = max(0, first)
+                anchor = heard
+                chunker = Chunker(offset: begin)
             }
-            return chunks + chunker!.append(samples)
+            heard += samples.count
+            return cuts + chunker!.append(samples).map(cut)
         }
 
-        func flush() -> Chunker.Chunk? {
+        func flush() -> Cut? {
             defer { chunker = nil }
-            return chunker?.flush()
+            return chunker?.flush().map(cut)
+        }
+
+        private func cut(_ chunk: Chunker.Chunk) -> Cut {
+            Cut(chunk: chunk, start: anchor + Int(((chunk.offset - begin) * Chunker.sampleRate).rounded()))
         }
     }
 }
@@ -639,23 +739,40 @@ extension Array where Element == MeetingEntry {
     /// Gesprochenes einsortieren – die Abschnitte beider Quellen werden nicht in ihrer Reihenfolge fertig.
     /// Ohne Kopfhörer hört das Mikrofon die anderen mit: Deckt sich ein eigener Beitrag fast mit einem der anderen aus
     /// denselben Sekunden, ist er deren Echo und fällt weg, egal welcher zuerst fertig wird.
-    mutating func addSpeech(_ text: String, by speaker: Speaker, at offset: TimeInterval) {
-        let entry = MeetingEntry(offset: offset, kind: .speech(speaker, text))
+    @discardableResult
+    mutating func addSpeech(_ text: String, by speaker: Speaker, person: Int? = nil, at offset: TimeInterval) -> MeetingEntry.ID {
+        let entry = MeetingEntry(offset: offset, kind: .speech(speaker, text), person: person)
         if speaker == .you {
-            if contains(where: { Self.isEcho(entry, of: $0) }) { return }
+            if !isEcho(entry) { insertSorted(entry) }
         } else {
-            removeAll { Self.isEcho($0, of: entry) }
+            insertSorted(entry)
+            let theirs = self
+            removeAll { abs($0.offset - offset) <= 35 && theirs.isEcho($0) }
         }
-        insertSorted(entry)
+        return entry.id
     }
 
-    /// Kurze Antworten („Ja, genau.“) sagen oft beide – die gelten nie als Echo.
-    private static func isEcho(_ yours: MeetingEntry, of theirs: MeetingEntry) -> Bool {
-        guard case .speech(.you, let mine) = yours.kind, case .speech(.others, let other) = theirs.kind,
-              abs(yours.offset - theirs.offset) <= 15 else { return false }
+    /// Kurze Antworten („Ja, genau.“) sagen oft beide – die gelten nie als Echo. Das Mikrofon hört in einem Stück, was bei
+    /// den Anderen nach Stimmen geteilt ist; verglichen wird deshalb auch mit mehreren Abschnitten hintereinander.
+    private func isEcho(_ yours: MeetingEntry) -> Bool {
+        guard case .speech(.you, let mine) = yours.kind else { return false }
         func words(_ text: String) -> [Substring] { TextCleanup.fold(text).split { !$0.isLetter && !$0.isNumber } }
         let spoken = words(mine)
-        return spoken.count >= 4
-            && TextCleanup.similarity(spoken.joined(separator: " "), words(other).joined(separator: " ")) >= 0.8
+        guard spoken.count >= 4 else { return false }
+        let said = spoken.joined(separator: " ")
+        let theirs = compactMap { entry -> (offset: TimeInterval, text: String)? in
+            guard case .speech(.others, let text) = entry.kind, abs(entry.offset - yours.offset) <= 35 else { return nil }
+            return (entry.offset, words(text).joined(separator: " "))
+        }
+        for start in theirs.indices where abs(theirs[start].offset - yours.offset) <= 15 {
+            var heard = ""
+            for next in theirs[start...] where next.offset - theirs[start].offset <= 20 {
+                heard += heard.isEmpty ? next.text : " " + next.text
+                // Bei zu verschiedener Länge kann es nicht passen; das spart das teure Vergleichen.
+                if Double(heard.count) * 0.8 > Double(said.count) { break }
+                if Double(heard.count) >= Double(said.count) * 0.8, TextCleanup.similarity(said, heard) >= 0.8 { return true }
+            }
+        }
+        return false
     }
 }

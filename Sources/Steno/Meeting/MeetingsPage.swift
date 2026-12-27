@@ -52,20 +52,25 @@ struct MeetingsPage: View {
     @ObservedObject var navigation: Navigation
     @ObservedObject var meeting: MeetingSession
     @ObservedObject var library: MeetingLibrary
+    let recordings: RecordingImport
     @State private var title = ""
     @State private var sources = Settings.meetingSources
+    @State private var dropTargeted = false
 
     var body: some View {
-        Group {
-            switch meeting.state {
-            case .idle:
-                if let item = navigation.meeting {
-                    MeetingDetailView(item: item, library: library, navigation: navigation)
-                } else {
-                    idle
-                }
-            case .running, .finishing:
+        // Ein Protokoll lässt sich auch während eines Meetings öffnen, etwa aus dem Menü; zurück geht es dann zum laufenden.
+        // Das bleibt so lange darunter bestehen, sonst wäre eine angefangene Notiz weg.
+        ZStack(alignment: .top) {
+            if meeting.state != .idle {
                 MeetingRunningView(meeting: meeting)
+                    .opacity(navigation.meeting == nil ? 1 : 0)
+                    .disabled(navigation.meeting != nil)
+                    .accessibilityHidden(navigation.meeting != nil)
+            }
+            if let item = navigation.meeting {
+                MeetingDetailView(item: item, library: library, navigation: navigation)
+            } else if meeting.state == .idle {
+                idle
             }
         }
         .onAppear { library.reload() }
@@ -76,44 +81,50 @@ struct MeetingsPage: View {
 
     private var idle: some View {
         PageScroll {
-            PageHeader(title: L("Meetings"), subtitle: L("Gespräche mit Zeitstempel mitschreiben."))
-            startCard
+            VStack(alignment: .leading, spacing: 24) {
+                PageHeader(title: L("Meetings"), subtitle: L("Gespräche mit Zeitstempel mitschreiben."))
+                startForm
+                RecordingDropArea(targeted: dropTargeted, choose: recordings.choose)
+            }
+            RecordingList(recordings: recordings) { navigation.meeting = $0 }
             MeetingList(library: library, navigation: navigation)
+        }
+        // Nicht `dropDestination(for: URL.self)`: Das nähme auch Links aus dem Browser an.
+        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+            recordings.add(providers)
+            return true
         }
     }
 
     // MARK: Starten
 
-    private var startCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            InputField(placeholder: MeetingSession.defaultTitle, text: $title, onSubmit: start)
-                .accessibilityLabel(L("Titel"))
-            HStack(spacing: 24) {
-                sourceSwitch(L("Mikrofon"), help: L("Deine Stimme"), source: .microphone)
-                sourceSwitch(L("Mac-Ton"), help: L("Was der Mac abspielt: Teams, Zoom, der Browser …"), source: .systemAudio)
-            }
-            HStack(alignment: .center, spacing: 16) {
-                Text(L("Nimm nur auf, wenn alle Beteiligten zustimmen (§ 201 StGB)."))
-                    .font(.system(size: 12)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 12)
+    private var startForm: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                InputField(placeholder: L("Titel (freiwillig)"), text: $title, onSubmit: start)
+                    .accessibilityLabel(L("Titel"))
                 Button(action: start) {
-                    // Der Start dauert beim ersten Mal ein paar Sekunden; so sieht man, dass etwas passiert.
-                    if meeting.isStarting {
-                        HStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        // Der Start dauert beim ersten Mal ein paar Sekunden; so sieht man, dass etwas passiert.
+                        if meeting.isStarting {
                             ProgressView().controlSize(.small)
                             Text(L("Startet …"))
+                        } else {
+                            Circle().fill(Theme.accent).frame(width: 7, height: 7)
+                            Text(L("Meeting starten"))
                         }
-                    } else {
-                        Text(L("Meeting starten"))
                     }
                 }
                 .buttonStyle(.pill(.primary, large: true))
                 .disabled(meeting.isStarting)
             }
             if let failure = meeting.startError { MeetingBanner(text: failure) }
+            HStack(spacing: 24) {
+                sourceSwitch(L("Mikrofon"), help: L("Deine Stimme"), source: .microphone)
+                sourceSwitch(L("Mac-Ton"), help: L("Was der Mac abspielt: Teams, Zoom, der Browser …"), source: .systemAudio)
+            }
+            Footnote(L("Nimm nur auf, wenn alle Beteiligten zustimmen (§ 201 StGB)."))
         }
-        .card()
     }
 
     private func sourceSwitch(_ name: String, help: String, source: MeetingSources) -> some View {
@@ -122,9 +133,9 @@ struct MeetingsPage: View {
             Settings.meetingSources = sources
             meeting.startError = nil
         })
-        return HStack(spacing: 8) {
-            Text(name).font(.system(size: 13.5))
-            Toggle(name, isOn: isOn).toggleStyle(.switch).labelsHidden().controlSize(.small)
+        return HStack(spacing: 9) {
+            Toggle(name, isOn: isOn).toggleStyle(.ink)
+            Text(name).font(.row).accessibilityHidden(true)
         }
         .help(help)
     }
@@ -146,49 +157,35 @@ private struct MeetingList: View {
 
     var body: some View {
         let items = library.items(matching: query)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
             if library.items.isEmpty {
-                placeholder("person.2", L("Noch keine Meetings."))
+                EmptyNote(title: L("Noch keine Meetings."),
+                          text: L("Jedes beendete Meeting steht danach hier, mit allem Gesagten und deinen Notizen."))
+                RowDivider()
             } else {
-                HStack(spacing: 12) {
-                    SectionTitle(L("Frühere Meetings"))
-                    Spacer(minLength: 12)
+                TitledGroup(title: L("Frühere Meetings")) {
                     SearchField(text: $query)
-                }
-                if items.isEmpty {
-                    placeholder("magnifyingglass", L("Nichts gefunden."))
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            if index > 0 { RowDivider() }
-                            MeetingRow(info: item.info) { navigation.meeting = item }
+                } content: {
+                    if items.isEmpty {
+                        EmptyNote(title: L("Nichts gefunden.")) {
+                            Button(L("Suche leeren")) { query = "" }.buttonStyle(.pill)
                         }
+                        RowDivider()
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .card(padding: 0)
+                    ForEach(items) { item in
+                        DatedMeeting(info: item.info) { navigation.meeting = item }
+                        RowDivider(inset: item.id == items.last?.id ? 0 : DatedMeeting.textInset)
+                    }
                 }
             }
-            folderLine
+            folderLine.padding(.top, 10)
         }
-    }
-
-    private func placeholder(_ symbol: String, _ text: String) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 22, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 56, height: 56)
-                .background(Theme.well, in: Circle())
-            Text(text).font(.system(size: 13.5, weight: .medium)).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 30)
     }
 
     private var folderLine: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "folder").font(.system(size: 12)).accessibilityHidden(true)
-            Text(folder).lineLimit(1).truncationMode(.middle)
+        HStack(spacing: 2) {
+            Image(systemName: "folder").font(.system(size: 12)).padding(.trailing, 7).accessibilityHidden(true)
+            Text(folder).lineLimit(1).truncationMode(.middle).help(folder)
             Spacer(minLength: 12)
             Button(L("Ändern …")) {
                 if MeetingFolder.choose() {
@@ -196,13 +193,10 @@ private struct MeetingList: View {
                     library.reload()
                 }
             }
-            .foregroundStyle(Theme.accentText)
-            Button(L("Im Finder zeigen"), action: MeetingFolder.reveal)
-                .foregroundStyle(Theme.accentText)
+            Button(L("Im Finder zeigen"), action: MeetingFolder.reveal).padding(.trailing, -12)
         }
-        .buttonStyle(.plain)
-        .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 4)
+        .buttonStyle(.pill(.plain))
+        .font(.detail)
+        .foregroundStyle(Theme.quiet)
     }
 }

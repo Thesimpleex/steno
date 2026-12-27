@@ -22,6 +22,8 @@ enum MeetingMarkdown {
         blocks.append([date, oneLine(L("Dauer"), timestamp(info.duration)), oneLine(info.participants)]
             .filter { !$0.isEmpty }.joined(separator: " · "))
 
+        if let summary = file.summary, !summary.isEmpty { blocks += self.summary(summary) }
+
         let tasks = entries.compactMap { entry -> String? in
             guard case .task(let text) = entry.kind else { return nil }
             return oneLine("- [ ]", timestamp(entry.offset), text)
@@ -29,8 +31,29 @@ enum MeetingMarkdown {
         if !tasks.isEmpty { blocks += ["## " + L("Aufgaben"), tasks.joined(separator: "\n")] }
 
         blocks.append("## " + L("Mitschrift"))
-        blocks += timeline(entries, othersLabel: info.othersLabel)
+        blocks += timeline(entries, info)
         return blocks.joined(separator: "\n\n") + "\n"
+    }
+
+    /// Setzt die Zusammenfassung in ein Protokoll ein, das jemand von Hand ergänzt hat: über die erste Überschrift, alles andere bleibt.
+    static func insert(_ summary: MeetingSummary, into text: String) -> String {
+        guard !summary.isEmpty, !text.contains("## " + L("Zusammenfassung") + "\n") else { return text }
+        let block = self.summary(summary).joined(separator: "\n\n")
+        guard let heading = text.firstMatch(of: #/^## /#.anchorsMatchLineEndings()) else { return text + "\n\n" + block + "\n" }
+        return text[..<heading.range.lowerBound] + block + "\n\n" + text[heading.range.lowerBound...]
+    }
+
+    /// Was das Sprachmodell aus dem Gespräch gezogen hat, jeder Punkt mit seiner Stelle in der Mitschrift.
+    private static func summary(_ summary: MeetingSummary) -> [String] {
+        var blocks = ["## " + L("Zusammenfassung"), L("Automatisch erstellt. Es gilt, was in der Mitschrift steht.")]
+        func add(_ title: String, _ lines: [String]) {
+            if !lines.isEmpty { blocks += ["### " + title, lines.joined(separator: "\n")] }
+        }
+        add(L("Kernaussagen"), summary.keyPoints.map { oneLine("-", timestamp($0.offset), $0.text) })
+        add(L("Entscheidungen"), summary.decisions.map { oneLine("-", timestamp($0.offset), $0.text) })
+        add(L("Aufgaben aus dem Gespräch"), summary.tasks.map { oneLine("- [ ]", timestamp($0.offset), $0.line) })
+        if let note = summary.note { blocks.append(note) }
+        return blocks
     }
 
     /// „12:40“, ab einer Stunde „1:05:30“. Unsinnige Werte aus einer von Hand bearbeiteten Datei ergeben „0:00“ statt eines Absturzes.
@@ -41,21 +64,21 @@ enum MeetingMarkdown {
     }
 
     /// Eine Zeile pro Eintrag; Aufgaben stehen nur oben, nicht noch einmal in der Mitschrift.
-    private static func timeline(_ entries: [MeetingEntry], othersLabel: String) -> [String] {
+    private static func timeline(_ entries: [MeetingEntry], _ info: MeetingInfo) -> [String] {
         var lines: [String] = []
-        var pending: (start: TimeInterval, last: TimeInterval, speaker: Speaker, texts: [String])?
+        var pending: (start: TimeInterval, last: TimeInterval, speaker: String, texts: [String])?
 
         func close() {
             guard let paragraph = pending else { return }
-            let name = paragraph.speaker == .you ? L("Du") : othersLabel
-            lines.append(oneLine("**\(timestamp(paragraph.start)) \(name):**", paragraph.texts.joined(separator: " ")))
+            lines.append(oneLine("**\(timestamp(paragraph.start)) \(paragraph.speaker):**", paragraph.texts.joined(separator: " ")))
             pending = nil
         }
 
         for entry in entries {
             let time = timestamp(entry.offset)
             switch entry.kind {
-            case .speech(let speaker, let text):
+            case .speech(_, let text):
+                let speaker = info.speakerName(of: entry)
                 if let current = pending, current.speaker == speaker, entry.offset - current.last <= paragraphGap {
                     pending?.last = entry.offset
                     pending?.texts.append(text)

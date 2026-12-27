@@ -49,6 +49,86 @@ final class MicrophoneTests: XCTestCase {
         XCTAssertEqual(capture.receive([1, 2], from: 1), true)
         XCTAssertEqual(capture.samples, [])
     }
+
+    /// AirPods weg, das nächste Mikrofon übernimmt: Alles Gesagte bleibt in einer Aufnahme, der Startton kommt nur einmal.
+    func testANewDeviceContinuesTheRecording() {
+        var capture = Microphone.Capture()
+        let id = capture.request()
+        XCTAssertTrue(capture.begin(id, session: 1, at: 100))
+        XCTAssertEqual(capture.receive([1, 2], from: 1, at: 101), true)
+        XCTAssertTrue(capture.begin(id, session: 2, again: true, at: 104))
+        XCTAssertFalse(capture.delivers)
+        XCTAssertEqual(capture.quietSince, 101, "still ist es seit dem letzten Puffer, nicht seit dem Wechsel")
+        XCTAssertNil(capture.receive([9], from: 1), "das alte Gerät zählt nicht mehr")
+        XCTAssertEqual(capture.receive([3], from: 2, at: 105), false)
+        XCTAssertEqual(capture.receive([4], from: 2, at: 106), false)
+        XCTAssertEqual(capture.quietSince, 106)
+        let pause = [Float](repeating: 0, count: 4_000)
+        XCTAssertEqual(capture.end(), [1, 2] + pause + [3, 4])
+    }
+
+    func testANewDeviceDoesNotReviveAFinishedRecording() {
+        var capture = Microphone.Capture()
+        let id = capture.request()
+        XCTAssertTrue(capture.begin(id, session: 1))
+        _ = capture.end()
+        XCTAssertFalse(capture.begin(id, session: 2, again: true))
+    }
+
+    /// Nur wenn wirklich Wörter fehlen können, gilt der Text als unvollständig.
+    func testNoticesWhenAPieceIsMissing() {
+        var capture = Microphone.Capture()
+        let id = capture.request()
+        XCTAssertTrue(capture.begin(id, session: 1, at: 100))
+        XCTAssertFalse(capture.isIncomplete(at: 104), "vor dem ersten Ton fehlt nichts")
+        _ = capture.receive([1], from: 1, at: 104)
+        XCTAssertFalse(capture.isIncomplete(at: 104.5))
+        XCTAssertTrue(capture.isIncomplete(at: 105.5), "gerade ausgefallen")
+        XCTAssertTrue(capture.begin(id, session: 2, again: true, at: 104.3))
+        _ = capture.receive([2], from: 2, at: 104.6)
+        XCTAssertFalse(capture.isIncomplete(at: 104.7), "ein schneller Wechsel kostet kein Wort")
+        _ = capture.receive([3], from: 2, at: 107)
+        XCTAssertTrue(capture.isIncomplete(at: 107), "das Loch bleibt, auch wenn wieder Ton kommt")
+        _ = capture.end()
+        XCTAssertTrue(capture.begin(capture.request(), session: 3, at: 200))
+        _ = capture.receive([4], from: 3, at: 201)
+        XCTAssertFalse(capture.isIncomplete(at: 201))
+    }
+
+    func testReplacingADeviceThatNeverDeliveredStillReportsTheFirstBuffer() {
+        var capture = Microphone.Capture()
+        let id = capture.request()
+        XCTAssertTrue(capture.begin(id, session: 1))
+        XCTAssertTrue(capture.begin(id, session: 2, again: true))
+        XCTAssertEqual(capture.receive([1], from: 2), true)
+        XCTAssertEqual(capture.end(), [1], "ohne Ton davor auch keine Pause")
+    }
+}
+
+/// Wann ein stummes Gerät neu geöffnet wird – und wann es genug ist.
+final class MicrophoneRecoveryTests: XCTestCase {
+    private func step(_ quiet: TimeInterval, _ running: TimeInterval?, _ allowance: TimeInterval) -> Microphone.Step {
+        Microphone.nextStep(quiet: quiet, running: running, allowance: allowance)
+    }
+
+    func testALostDeviceIsReplacedAtOnce() {
+        XCTAssertEqual(step(0.1, nil, 2), .reopen)
+        XCTAssertEqual(step(6.9, nil, 5), .reopen, "kurz nach dem Abziehen gibt es manchmal noch kein neues")
+        XCTAssertEqual(step(7, nil, 5), .giveUp)
+    }
+
+    func testARunningDeviceThatFallsSilentIsReplaced() {
+        XCTAssertEqual(step(0.1, 60, 2), .wait)
+        XCTAssertEqual(step(1.9, 60, 2), .wait)
+        XCTAssertEqual(step(2, 60, 2), .reopen)
+    }
+
+    func testAFreshDeviceGetsTimeToStart() {
+        XCTAssertEqual(step(4.9, 4.9, 5), .wait, "Bluetooth braucht manchmal Sekunden")
+        XCTAssertEqual(step(5, 5, 5), .reopen)
+        XCTAssertEqual(step(9, 2, 5), .wait, "auch wenn es davor schon lange still war")
+        XCTAssertEqual(step(10, 5, 5), .giveUp)
+    }
 }
 
 /// Welches Mikrofon geöffnet wird – ein Bluetooth-Headset nur, wenn es nicht anders geht.

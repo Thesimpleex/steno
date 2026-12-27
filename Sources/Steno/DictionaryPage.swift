@@ -18,11 +18,11 @@ struct DictionaryPage: View {
                     HStack(spacing: 8) {
                         InputField(placeholder: L("z. B. ein Name"), text: $word, onSubmit: addWord)
                         Button(L("Hinzufügen"), action: addWord)
-                            .buttonStyle(.pill(.primary))
+                            .buttonStyle(.pill(.primary, large: true))
                             .disabled(!canAddWord)
                     }
                     if store.woerter.isEmpty {
-                        Text(L("Noch keine Wörter.")).font(.system(size: 12.5)).foregroundStyle(.secondary)
+                        Text(L("Noch keine Wörter.")).font(.row).foregroundStyle(Theme.quiet)
                     } else {
                         FlowLayout(spacing: 8) {
                             ForEach(store.woerter, id: \.self) { entry in
@@ -30,68 +30,65 @@ struct DictionaryPage: View {
                             }
                         }
                     }
+                    Footnote(L("Steno achtet beim Zuhören darauf und korrigiert ähnlich klingende Verhörer automatisch."))
                 }
-                .card(padding: 16)
-                Footnote(L("Steno gibt sie Whisper als Hinweis und korrigiert ähnlich klingende Verhörer automatisch."))
+                .padding(.top, 14)
             }
 
             TitledGroup(title: L("Feste Ersetzungen")) {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 8) {
-                        InputField(placeholder: L("Whisper schreibt …"), text: $from)
-                        Image(systemName: "arrow.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                // Ein Raster, damit jede Ersetzung genau unter ihrem Feld steht.
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 0) {
+                    GridRow {
+                        InputField(placeholder: L("Steno schreibt …"), text: $from)
+                        arrow
                         InputField(placeholder: L("… richtig ist"), text: $to, onSubmit: addReplacement)
                         Button(L("Hinzufügen"), action: addReplacement)
-                            .buttonStyle(.pill(.primary))
+                            .buttonStyle(.pill(.primary, large: true))
                             .disabled(from.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
-                    .padding(16)
+                    .padding(.vertical, 14)
                     ForEach(store.ersetzungen) { r in
-                        RowDivider()
-                        HStack(spacing: 10) {
-                            Text(r.von).font(.system(size: 13.5))
-                            Image(systemName: "arrow.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                            Text(r.zu).font(.system(size: 13.5, weight: .medium))
-                            Spacer()
-                            Button { store.ersetzungen.removeAll { $0.id == r.id } } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .frame(width: 24, height: 24)
-                                    .background(Theme.well, in: Circle())
-                                    .contentShape(Circle())
+                        RowDivider().gridCellColumns(4)
+                        GridRow {
+                            Text(r.von).font(.row).foregroundStyle(Theme.quiet).padding(.leading, 11)
+                            arrow
+                            Text(r.zu).font(.rowTitle).padding(.leading, 11)
+                            IconButton(symbol: "xmark", name: L("%@ entfernen", r.von), size: 24) {
+                                store.ersetzungen.removeAll { $0.id == r.id }
                             }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.secondary)
-                            .help(L("Entfernen"))
-                            .accessibilityLabel(L("%@ entfernen", r.von))
+                            .gridColumnAlignment(.trailing)
+                            .padding(.trailing, -6)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 7)
                     }
                 }
-                .card(padding: 0)
+                if !store.ersetzungen.isEmpty { RowDivider() }
                 Footnote(L("Werden immer exakt ersetzt – für Fälle, die der automatische Abgleich nicht erkennt."))
+                    .padding(.top, store.ersetzungen.isEmpty ? 0 : 12)
             }
 
             TitledGroup(title: L("Korrektur testen")) {
                 VStack(alignment: .leading, spacing: 12) {
                     InputField(placeholder: L("z. B. „Termin mit Frau Meyr“ – einen Satz mit falsch geschriebenem Namen"), text: $sample)
                     if !sample.isEmpty {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Image(systemName: "arrow.turn.down.right").font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.green)
-                            Text(corrected).textSelection(.enabled)
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            arrow
+                            Text(corrected).font(.spoken).foregroundStyle(Theme.ink).textSelection(.enabled)
                         }
-                        .font(.system(size: 13.5, weight: .medium))
+                        .padding(.leading, 11)
                     }
+                    Footnote(L("Prüft deine Einträge ohne Diktieren: Darunter steht der Satz so, wie Steno ihn nach dem Diktat einfügen würde."))
                 }
-                .card(padding: 16)
+                .padding(.top, 14)
                 .onChange(of: sample, initial: true) { correctSample() }
                 .onChange(of: store.woerter) { correctSample() }
                 .onChange(of: store.ersetzungen.map { [$0.von, $0.zu] }) { correctSample() }
-                Footnote(L("Prüft deine Einträge ohne Diktieren: Darunter steht der Satz so, wie Steno ihn nach dem Diktat einfügen würde."))
             }
         }
+    }
+
+    private var arrow: some View {
+        Image(systemName: "arrow.right").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.quiet).accessibilityHidden(true)
     }
 
     /// Ein Wort, das schon in der Liste steht, lässt sich nicht noch einmal hinzufügen – der Knopf zeigt das gleich.

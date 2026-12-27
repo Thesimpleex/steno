@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 struct HistoryPage: View {
+    @ObservedObject var state: AppState
     let navigation: Navigation
     @ObservedObject private var store = HistoryStore.shared
     @State private var query = ""
@@ -14,51 +15,38 @@ struct HistoryPage: View {
             .map { (Self.title(for: $0.key), $0.value) }
     }
 
+    private var words: Int { store.entries.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count } }
+
     var body: some View {
         let days = self.days
         return PageScroll {
             PageHeader(title: L("Verlauf"),
                        subtitle: store.retentionDays == 0 ? L("Der Verlauf ist ausgeschaltet.")
-                           : L("Einträge: %lld · Aufbewahrung: %@", store.entries.count, retentionLabel(store.retentionDays))) {
+                           : L("Einträge: %lld · Wörter: %@ · Aufbewahrung: %@", store.entries.count, words.formatted(),
+                               retentionLabel(store.retentionDays))) {
                 if !store.entries.isEmpty { SearchField(text: $query) }
             }
 
             if store.retentionDays == 0, store.entries.isEmpty {
-                VStack(spacing: 14) {
-                    Image(systemName: "clock.badge.xmark")
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 56, height: 56)
-                        .background(Theme.well, in: Circle())
-                    Text(L("Diktate werden nicht gespeichert.")).font(.system(size: 13.5, weight: .medium)).foregroundStyle(.secondary)
+                EmptyNote(title: L("Diktate werden nicht gespeichert.")) {
                     Button(L("Einstellungen öffnen")) { navigation.page = .settings }.buttonStyle(.pill)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 60)
+            } else if store.entries.isEmpty {
+                EmptyNote(title: L("Noch keine Diktate."),
+                          text: L("%@ halten, sprechen, loslassen. Danach steht der Text am Cursor und zum Nachlesen auch hier.",
+                                  state.hotKey.symbol))
             } else if days.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: store.entries.isEmpty ? "waveform" : "magnifyingglass")
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 56, height: 56)
-                        .background(Theme.well, in: Circle())
-                    Text(store.entries.isEmpty ? L("Noch keine Diktate.") : L("Nichts gefunden."))
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.secondary)
+                EmptyNote(title: L("Nichts gefunden.")) {
+                    Button(L("Suche leeren")) { query = "" }.buttonStyle(.pill)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 60)
             }
 
             ForEach(days, id: \.title) { day in
                 TitledGroup(title: day.title) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(day.entries.enumerated()), id: \.element.id) { index, entry in
-                            if index > 0 { RowDivider(inset: 72) }
-                            HistoryRow(entry: entry)
-                        }
+                    ForEach(Array(day.entries.enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 { RowDivider(inset: DictationRow<EmptyView>.textInset) }
+                        HistoryRow(entry: entry)
                     }
-                    .card(padding: 0)
                 }
             }
         }
@@ -77,56 +65,59 @@ struct HistoryPage: View {
     }
 }
 
-private struct HistoryRow: View {
-    let entry: HistoryEntry
+/// Ein Diktat in Verlauf und Startseite: links wann, in der Mitte der Text, rechts „Kopieren“.
+struct DictationRow<Content: View>: View {
+    let time: String
+    let copy: () -> Void
+    /// Mit `delete` gibt es ein Kontextmenü zum Kopieren und Löschen.
+    var delete: (() -> Void)?
+    @ViewBuilder var content: Content
     @State private var hovering = false
     @State private var copied = false
 
-    private static let time: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.timeStyle = .short
-        return formatter
-    }()
+    static var timeWidth: CGFloat { 60 }  // auch „12:43 PM“
+    static var textInset: CGFloat { timeWidth + 12 }
 
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 16) {
-            Text(Self.time.string(from: entry.date))
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 40, alignment: .leading)
-            Text(entry.text)
-                .font(.system(size: 13.5))
-                .lineSpacing(3)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button(action: copy) {
-                Label(copied ? L("Kopiert") : L("Kopieren"), systemImage: copied ? "checkmark" : "doc.on.doc")
-                    .labelStyle(.iconOnly)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(copied ? Color.green : .primary)
-                    .frame(width: 28, height: 24)
-                    .background(Theme.well, in: Capsule())
-                    .contentShape(Capsule())
+    @ViewBuilder var body: some View {
+        if let delete {
+            row.contextMenu {
+                Button(L("Kopieren")) { copyAndConfirm(copy, $copied) }
+                Button(L("Löschen"), role: .destructive, action: delete)
             }
-            .buttonStyle(.plain)
-            .opacity(hovering || copied ? 1 : 0)
-            .help(L("Kopieren"))
-        }
-        .padding(.leading, 16)
-        .padding(.trailing, 12)
-        .padding(.vertical, 13)
-        .background(Color.primary.opacity(hovering ? 0.025 : 0))
-        .onHover { hovering = $0 }
-        .contextMenu {
-            Button(L("Kopieren"), action: copy)
-            Button(L("Löschen"), role: .destructive) { HistoryStore.shared.delete(entry) }
+        } else {
+            row
         }
     }
 
-    private func copy() {
-        TextInsertion.copy(entry.text)
-        copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+    private var row: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(time)
+                .font(.time)
+                .foregroundStyle(Theme.quiet)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(width: Self.timeWidth, alignment: .leading)
+            content
+                .font(.spoken)
+                .foregroundStyle(Theme.ink)
+                .lineSpacing(4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            CopyButton(copy: copy, copied: $copied).padding(.trailing, -6)
+        }
+        .padding(.vertical, 11)
+        .rowHover(hovering)
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct HistoryRow: View {
+    let entry: HistoryEntry
+
+    var body: some View {
+        DictationRow(time: entry.date.formatted(date: .omitted, time: .shortened), copy: { TextInsertion.copy(entry.text) },
+                     delete: { HistoryStore.shared.delete(entry) }) {
+            PolishedText(entry: entry)
+        }
     }
 }
 

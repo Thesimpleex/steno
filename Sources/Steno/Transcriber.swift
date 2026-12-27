@@ -1,126 +1,171 @@
 import Foundation
 import os
-import whisper
 
-/// Ein Whisper-Modell über whisper.cpp mit Metal. whisper.cpp ist nicht threadsicher,
-/// deshalb läuft jeder Aufruf auf derselben seriellen Queue.
+/// Reiht alle Umwandlungen für das geladene Modell auf: Diktate zuerst, dann der Live-Text, dann Meetings und Aufnahmen.
+/// Die Modelle sind nicht threadsicher, deshalb läuft jeder Aufruf auf derselben seriellen Queue.
 final class Transcriber {
     private let queue = DispatchQueue(label: "steno.transcriber", qos: .userInitiated)
     /// Meeting-Abschnitte stehen hier an – so liegt immer höchstens einer vor einem Diktat auf `queue`.
     private let background = DispatchQueue(label: "steno.transcriber.background", qos: .utility)
     /// Diktate, die anstehen oder laufen. Solange es eins gibt, fängt kein Meeting-Abschnitt an.
     private let dictations = DispatchGroup()
-    private var context: OpaquePointer?
-    private let voiceDetector: String?
-    private let threads = Int32(max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 2)))
-    private static let minimumSamples = 17_600      // whisper.cpp verlangt gut eine Sekunde Audio
-    private static let windowSamples = 30 * 16_000  // so viel Audio liest Whisper auf einmal
+    private var engine: SpeechEngine?
+    /// Fertige Abschnitte und Nahtstellen des letzten Diktats, nach ihrem Ton. Nur auf `queue`.
+    private var finished: [Int: String] = [:]
+    private var spoken: (key: Int, language: String)?
+    private var forgetting: DispatchWorkItem?
 
-    init?(model: String, voiceDetector: String?) {
-        whisper_log_set({ _, _, _ in }, nil)
-        var params = whisper_context_default_params()
-        params.use_gpu = true
-        params.flash_attn = true
-        guard let context = whisper_init_from_file_with_params(model, params) else { return nil }
-        self.context = context
-        self.voiceDetector = voiceDetector
-        // Einmal Stille durchrechnen, damit die GPU-Kernel beim ersten Diktat schon kompiliert sind.
-        queue.async { _ = self.run([], prompt: "", language: "de", detectSpeech: false) }
+    /// `model`: eine ggml-Datei für Whisper oder ein Ordner mit Parakeet.
+    convenience init?(model: URL, voiceDetector: String?) {
+        var isFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: model.path, isDirectory: &isFolder) else { return nil }
+        let engine: SpeechEngine? = isFolder.boolValue ? Parakeet(folder: model) : WhisperEngine(model: model.path, voiceDetector: voiceDetector)
+        guard let engine else { return nil }
+        self.init(engine: engine)
     }
 
-    deinit { if let context { whisper_free(context) } }
+    init(engine: SpeechEngine) {
+        self.engine = engine
+        queue.async { engine.warmUp() }
+    }
 
     /// `cancellation`: wird sie ausgelöst, bevor die Umwandlung an der Reihe ist, entfällt sie („“ als Ergebnis).
-    func transcribe(_ samples: [Float], prompt: String, language: String, cancellation: Cancellation? = nil,
+    func transcribe(_ samples: [Float], words: [String], language: String, cancellation: Cancellation? = nil,
                     completion: @escaping (String) -> Void) {
         dictations.enter()
         queue.async {
             defer { self.dictations.leave() }
             guard cancellation?.isCancelled != true else { return completion("") }
-            completion(self.run(samples, prompt: prompt, language: language, detectSpeech: true))
+            completion(self.run(samples, words: words, language: language, cancellation: cancellation, reuse: true))
+            self.forgetSoon()
+        }
+    }
+
+    /// Der Text einer noch laufenden Aufnahme, für die Anzeige, und wie lange das Modell gerechnet hat. nil, wenn er nicht
+    /// mehr gebraucht wird oder das Modell gerade wechselt.
+    /// `finishedOnly`: nur die Abschnitte, an denen sich nichts mehr ändert – damit nach der Aufnahme weniger zu tun ist.
+    func preview(_ samples: [Float], words: [String], language: String, finishedOnly: Bool, cancellation: Cancellation,
+                 completion: @escaping (String?, TimeInterval) -> Void) {
+        dictations.enter()
+        queue.async {
+            defer { self.dictations.leave() }
+            guard !cancellation.isCancelled, self.engine != nil else { return completion(nil, 0) }
+            self.forgetting?.cancel()
+            let start = Date.now
+            let text = self.run(samples, words: words, language: language, cancellation: cancellation, reuse: true, finishedOnly: finishedOnly, isEnd: false)
+            completion(cancellation.isCancelled ? nil : text, Date.now.timeIntervalSince(start))
         }
     }
 
     /// Für Meetings. Ein Diktat geht immer vor: Der Abschnitt fängt erst an, wenn keins mehr ansteht – und weil
     /// Abschnitte höchstens 20 s lang sind, wartet ein Diktat höchstens auf einen. Das Ergebnis kommt auf einer
     /// Hintergrund-Queue; nil heißt, das Modell wurde vorher geschlossen (Modellwechsel).
-    func transcribeBackground(_ samples: [Float], prompt: String, language: String,
+    func transcribeBackground(_ samples: [Float], words: [String], language: String,
                               completion: @escaping (String?) -> Void) {
         background.async {
             self.dictations.wait()
             completion(self.queue.sync {
-                self.context == nil ? nil : self.run(samples, prompt: prompt, language: language, detectSpeech: true)
+                self.engine == nil ? nil : self.run(samples, words: words, language: language)
             })
         }
     }
 
-    func transcribeNow(_ samples: [Float], prompt: String, language: String) -> String {
-        queue.sync { run(samples, prompt: prompt, language: language, detectSpeech: true) }
+    func transcribeNow(_ samples: [Float], words: [String], language: String) -> String {
+        queue.sync { run(samples, words: words, language: language) }
     }
 
-    /// Vor dem Beenden aufrufen, sonst bricht ggml-metal beim Aufräumen mit einem Assert ab.
+    /// Vor dem Beenden aufrufen. Wartet, falls gerade noch eine Umwandlung läuft.
     func close() {
         queue.sync {
-            if let context { whisper_free(context) }
-            context = nil
+            engine?.close()
+            engine = nil
+            finished = [:]
+            spoken = nil
         }
     }
 
-    private func run(_ samples: [Float], prompt: String, language: String, detectSpeech: Bool) -> String {
-        guard let context else { return "" }
-        let audio = samples + [Float](repeating: 0, count: max(0, Self.minimumSamples - samples.count))
-        let language = language == "auto" ? likelyLanguage(audio, context) : language
-        let detector = detectSpeech ? voiceDetector : nil
-        let promptTokens = tokenCount(prompt, context)
+    private static let seam = 4 * 16_000  // so viel Ton vor und nach einem Schnitt entscheidet über das Satzzeichen
 
-        var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
-        params.n_threads = threads
-        params.no_context = true
-        // Längere Aufnahmen liest Whisper in 30-Sekunden-Fenstern. Mit Zeitmarken setzt jedes Fenster am letzten
-        // Satzende an statt mitten im Wort – sonst gingen dort Wörter verloren.
-        params.no_timestamps = audio.count <= Self.windowSamples
-        // Das Wörterbuch gilt in jedem Fenster, der Text des vorigen Fensters nicht: Verhört sich Whisper einmal,
-        // soll sich das nicht als Schleife bis zum Ende fortsetzen.
-        params.carry_initial_prompt = true
-        params.n_max_text_ctx = promptTokens > 0 ? promptTokens + 1 : 0
-        params.suppress_nst = true
-        params.print_progress = false
-        params.print_realtime = false
-        params.print_timestamps = false
-        params.vad = detector != nil
+    /// Wandelt Abschnitt für Abschnitt um. Im letzten kann noch etwas dazukommen; die davor bleiben, wie sie sind, und
+    /// werden mit `reuse` nur einmal umgewandelt. Einen angefangenen davon bricht nichts ab: Er wird noch gebraucht – außer
+    /// das Modell ist mit der ganzen Aufnahme am Stück womöglich schneller.
+    private func run(_ samples: [Float], words: [String], language: String, cancellation: Cancellation? = nil,
+                     reuse: Bool = false, finishedOnly: Bool = false, isEnd: Bool = true) -> String {
+        guard let engine else { return "" }
+        var used: Set<Int> = []
+        let segments = Segments.split(samples, window: engine.window)
+        if finishedOnly, segments.count == 1 { return "" }
+        let language = language == "auto" ? spokenLanguage(in: samples, segments, engine, reuse: reuse) : language
+        func text(_ range: Range<Int>, isFinal: Bool) -> String? {
+            let part = Array(samples[range])
+            guard reuse, isFinal else { return engine.transcribe(part, words: words, language: language, cancellation: cancellation) }
+            let key = Self.key(part, words, language)
+            used.insert(key)
+            if finished[key] == nil { finished[key] = engine.transcribe(part, words: words, language: language, cancellation: engine.passCost == nil ? nil : cancellation) }
+            return finished[key]
+        }
 
-        let status = language.withCString { lang in
-            prompt.withCString { promptText in
-                (detector ?? "").withCString { detectorPath in
-                    params.language = lang
-                    params.initial_prompt = prompt.isEmpty ? nil : promptText
-                    params.vad_model_path = detector == nil ? nil : detectorPath
-                    return audio.withUnsafeBufferPointer { whisper_full(context, params, $0.baseAddress, Int32($0.count)) }
-                }
+        if isEnd, segments.count > 1, let passCost = engine.passCost {
+            // Was noch zu tun wäre: die Abschnitte und Nähte, die nicht schon fertig sind – oder alles am Stück.
+            let seams = segments.dropFirst().map { max(0, $0.lowerBound - Self.seam)..<min(samples.count, $0.lowerBound + Self.seam) }
+            let missing = (segments + seams).filter { finished[Self.key(Array(samples[$0]), words, language)] == nil }
+            let windows = (samples.count + engine.window - 1) / engine.window
+            if samples.count + windows * passCost <= missing.reduce(0, { $0 + $1.count + passCost }) {
+                let text = engine.transcribe(samples, words: words, language: language, cancellation: cancellation)
+                return cancellation?.isCancelled == true ? "" : engine.polish(text ?? Segments.gap, language: language)
             }
         }
-        guard status == 0 else { return "" }
-        return (0..<whisper_full_n_segments(context))
-            .compactMap { whisper_full_get_segment_text(context, $0).map { String(cString: $0) } }
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+
+        var whole = ""
+        for (i, segment) in segments.enumerated() {
+            let isOpen = i == segments.count - 1, cut = segment.lowerBound
+            let around = max(0, cut - Self.seam)..<min(samples.count, cut + Self.seam), isSeamFinal = cut + Self.seam <= samples.count
+            guard cancellation?.isCancelled != true else { return "" }
+            let seam = i > 0 && (isSeamFinal || !finishedOnly) ? text(around, isFinal: isSeamFinal) : nil
+            guard cancellation?.isCancelled != true else { return "" }
+            if isOpen, finishedOnly { break }
+            // Eine Lücke soll man sehen. Beim nächsten Mal wird der Abschnitt noch einmal versucht.
+            whole = Segments.join(whole, text(segment, isFinal: !isOpen) ?? Segments.gap, seam: seam)
+        }
+        guard cancellation?.isCancelled != true else { return "" }
+        if reuse { finished = finished.filter { used.contains($0.key) } }  // ohne die der Aufnahme davor
+        return engine.polish(whole, language: language)
     }
 
-    private func tokenCount(_ text: String, _ context: OpaquePointer) -> Int32 {
-        guard !text.isEmpty else { return 0 }
-        var tokens = [whisper_token](repeating: 0, count: 1024)
-        return abs(whisper_tokenize(context, text, &tokens, Int32(tokens.count)))  // negativ: Puffer zu klein
+    /// Eine Sprache für die ganze Aufnahme: An einem kurzen Rest wie „Danke“ wäre sie nicht zu erkennen, an Stille auch nicht.
+    /// Es zählt der erste Abschnitt, in dem jemand spricht.
+    private func spokenLanguage(in samples: [Float], _ segments: [Range<Int>], _ engine: SpeechEngine, reuse: Bool) -> String {
+        guard let i = segments.firstIndex(where: { Segments.voiced(in: Array(samples[$0])) >= 16_000 }) ?? segments.indices.first
+        else { return "auto" }
+        let part = Array(samples[segments[i]]), key = Self.key(part, [], "")
+        if reuse, let known = spoken, known.key == key { return known.language }
+        let language = engine.detectLanguage(of: part)
+        if reuse, i < segments.count - 1 { spoken = (key, language) }  // im letzten kommt noch etwas dazu
+        return language
     }
 
-    /// Wahrscheinlichste Sprache unter den gängigen – freie Erkennung liegt bei kurzen Schnipseln gern daneben.
-    /// Kostet einen zusätzlichen Encoder-Durchlauf.
-    private func likelyLanguage(_ audio: [Float], _ context: OpaquePointer) -> String {
-        let window = Array(audio.prefix(Self.windowSamples))  // die Erkennung schaut ohnehin nur auf die ersten 30 s
-        let converted = window.withUnsafeBufferPointer { whisper_pcm_to_mel(context, $0.baseAddress, Int32($0.count), threads) }
-        var probabilities = [Float](repeating: 0, count: Int(whisper_lang_max_id()) + 1)
-        guard converted == 0, whisper_lang_auto_detect(context, 0, threads, &probabilities) >= 0 else { return "de" }
-        return SpeechLanguage.detectable.max { probabilities[Int(whisper_lang_id($0))] < probabilities[Int(whisper_lang_id($1))] } ?? "de"
+    /// Ist das Diktat zu Ende, bleibt nichts davon im Speicher liegen – außer für den Augenblick, in dem es noch
+    /// weitergehen kann.
+    func recordingEnded() {
+        queue.async { self.forgetSoon() }
+    }
+
+    private func forgetSoon() {
+        forgetting?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.finished = [:]
+            self?.spoken = nil
+        }
+        forgetting = work
+        queue.asyncAfter(deadline: .now() + 15, execute: work)
+    }
+
+    private static func key(_ samples: [Float], _ words: [String], _ language: String) -> Int {
+        var hasher = Hasher()
+        samples.withUnsafeBytes { hasher.combine(bytes: $0) }
+        hasher.combine(words)
+        hasher.combine(language)
+        return hasher.finalize()
     }
 }
 

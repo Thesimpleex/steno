@@ -2,64 +2,93 @@ import AppKit
 import SwiftUI
 
 extension View {
-    /// Kapsel für den Sprecher: „Du“ in Tinte, die anderen zart hinterlegt.
-    func speakerChip(_ speaker: Speaker) -> some View {
-        font(.system(size: 11.5, weight: .semibold))
+    /// Der Name vor dem Gesagten: „Du“ in Tinte, die anderen einen Ton leiser. Bewusst ohne Fläche – auffallen soll der Text.
+    func speakerName(_ speaker: Speaker) -> some View {
+        font(.system(size: 12.5, weight: .semibold))
             .lineLimit(1)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 2.5)
-            .foregroundStyle(speaker == .you ? Theme.onInk : Color.primary)
-            .background(speaker == .you ? Theme.ink : Theme.well, in: Capsule())
+            .foregroundStyle(speaker == .you ? Theme.ink : Theme.quiet)
     }
 }
 
-/// So breit ist ein Name in der Sprecherkapsel, ohne deren Innenabstand.
+/// So breit ist ein Name in der Spalte für die Sprecher.
 func speakerNameWidth(_ name: String) -> CGFloat {
-    ceil((name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .semibold)]).width)
+    ceil((name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12.5, weight: .semibold)]).width)
 }
 
 /// Die Einträge eines Meetings untereinander. Mit `remove` lassen sie sich löschen (laufendes Meeting),
-/// ohne ist die Zeitleiste nur zum Lesen.
+/// ohne ist die Zeitleiste nur zum Lesen. Mit `edit` öffnet der Name ein Menü, das Abschnitte einer anderen Person gibt.
 struct MeetingTimeline: View, Equatable {
     let entries: [MeetingEntry]
-    let othersLabel: String
+    let info: MeetingInfo
     /// Ordner des Meetings; dort liegen die Bilder.
     let folder: URL?
     var remove: ((MeetingEntry) -> Void)?
+    var edit: PeopleEdit?
 
-    /// Die Pegel ändern sich oft; die Zeitleiste soll dann nicht neu gebaut werden. `remove` zählt nicht mit:
+    /// Die Pegel ändern sich oft; die Zeitleiste soll dann nicht neu gebaut werden. `remove` und `edit` zählen nicht mit:
     /// Es ist immer dasselbe Meeting.
     static func == (a: Self, b: Self) -> Bool {
-        a.entries == b.entries && a.othersLabel == b.othersLabel && a.folder == b.folder
+        a.entries == b.entries && a.info.othersLabel == b.info.othersLabel && a.info.people == b.info.people && a.folder == b.folder
     }
 
-    /// So breit ist die Spalte für die Sprecher: wie der Name der Anderen, damit er nicht abgeschnitten wird.
-    private var labelWidth: CGFloat { min(max(speakerNameWidth(othersLabel) + 20, 56), 132) }
+    /// So breit ist die Spalte für die Sprecher: wie der längste Name, damit keiner abgeschnitten wird.
+    /// Mindestens so breit wie „Aufgabe“ samt Symbol.
+    private var labelWidth: CGFloat {
+        let kinds = max(speakerNameWidth(L("Aufgabe")), speakerNameWidth(L("Notiz")), speakerNameWidth(L("Bild"))) + EntryRow.iconWidth
+        let names = ([info.othersLabel, L("Du")] + info.distinctPeople.map(\.label)).map(speakerNameWidth)
+        return min(max(names.max()!, kinds) + 2, 132)
+    }
 
     /// „1:02:15“ braucht mehr Platz als „12:40“.
     private var timeWidth: CGFloat { (entries.map(\.offset).max() ?? 0) >= 3600 ? 58 : 46 }
 
+    /// Wer an dieser Stelle spricht; bei Notizen, Bildern und außerhalb der Liste niemand.
+    private func speaker(at index: Int) -> String {
+        entries.indices.contains(index) ? info.speakerName(of: entries[index]) : ""
+    }
+
+    /// Was unter einem Namen steht: dieser Abschnitt und die folgenden, bis jemand anderes spricht.
+    private func run(from index: Int) -> [MeetingEntry.ID] {
+        let name = speaker(at: index)
+        return entries[index...].prefix { info.speakerName(of: $0) == name && $0.isFromOthers }.map(\.id)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(entries) { entry in
-                EntryRow(entry: entry, othersLabel: othersLabel, timeWidth: timeWidth, labelWidth: labelWidth, folder: folder, remove: remove)
+        let timeWidth = self.timeWidth, labelWidth = self.labelWidth  // einmal messen, nicht für jede Zeile
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                let first = speaker(at: index) != speaker(at: index - 1)
+                EntryRow(entry: entry, namesSpeaker: first, info: info, run: first && edit != nil ? run(from: index) : [entry.id],
+                         timeWidth: timeWidth, labelWidth: labelWidth, folder: folder, remove: remove, edit: edit)
             }
         }
     }
 }
 
 private struct EntryRow: View {
+    static let iconWidth: CGFloat = 20
+
     let entry: MeetingEntry
-    let othersLabel: String
+    /// Spricht dieselbe Person weiter, steht ihr Name nicht noch einmal da – wie im Textbuch.
+    let namesSpeaker: Bool
+    let info: MeetingInfo
+    /// Die Abschnitte, für die der Name an dieser Zeile steht.
+    let run: [MeetingEntry.ID]
     let timeWidth: CGFloat
     let labelWidth: CGFloat
     let folder: URL?
     let remove: ((MeetingEntry) -> Void)?
+    let edit: PeopleEdit?
+    @State private var hovering = false
+    /// War die Maus schon einmal hier? Tausend Menüs, die niemand sieht, machten lange Protokolle doppelt so träge.
+    @State private var touched = false
 
     private var readOnly: Bool { remove == nil }
 
     @ViewBuilder var body: some View {
-        let row = content.padding(.vertical, isMark ? 12 : 7).contentShape(Rectangle())
+        let row = content
+            .padding(.vertical, isMark ? 12 : 7)
+            .contentShape(Rectangle())
         // Nur mit Löschen ein Menü: Beim Lesen soll das Menü der Textauswahl (Kopieren) nicht von einem leeren verdeckt werden.
         if let remove {
             row.contextMenu { Button(L("Eintrag löschen"), role: .destructive) { remove(entry) } }
@@ -77,27 +106,38 @@ private struct EntryRow: View {
         switch entry.kind {
         case .speech(let speaker, let text):
             line {
-                Text(speaker == .you ? L("Du") : othersLabel).speakerChip(speaker)
+                if let edit, speaker == .others, info.people != nil, namesSpeaker || touched {
+                    // In den folgenden Zeilen derselben Person zeigt erst die Maus den Namen – auch die lassen sich so einzeln ändern.
+                    SpeakerMenu(entry: entry, info: info, run: run, edit: edit).opacity(namesSpeaker || hovering ? 1 : 0)
+                } else {
+                    Text(name).speakerName(speaker).opacity(namesSpeaker ? 1 : 0).accessibilityHidden(true)
+                }
             } content: {
-                paragraph(text)
+                paragraph(text, font: .spoken, lineSpacing: 4).accessibilityLabel(name + ": " + text)
+                    .accessibilityActions { if speaker == .others, info.people != nil, let edit { assignments(edit) } }
             }
+            .onHover {
+                hovering = $0
+                if $0 { touched = true }
+            }
+        // Notizen und Aufgaben hat man selbst getippt, sie stehen deshalb in der Systemschrift.
         case .note(let text):
             line {
-                glyph("pencil", L("Notiz"))
+                kind("pencil", L("Notiz"))
             } content: {
-                paragraph(text, weight: .medium)
+                paragraph(text, font: .system(size: 13.5, weight: .semibold), lineSpacing: 3)
             }
         case .task(let text):
             line {
-                glyph("square", L("Aufgabe"))
+                kind("square", L("Aufgabe"))
             } content: {
-                paragraph(text, weight: .medium)
+                paragraph(text, font: .system(size: 13.5, weight: .semibold), lineSpacing: 3)
             }
         case .mark:
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 time
-                HStack(spacing: 8) {
-                    Image(systemName: "flag.fill").font(.system(size: 10.5)).foregroundStyle(Theme.accent)
+                HStack(spacing: 10) {
+                    Image(systemName: "flag.fill").font(.system(size: 11)).foregroundStyle(Theme.accent)
                     Rectangle().fill(Theme.hairline).frame(height: 1)
                 }
             }
@@ -105,39 +145,54 @@ private struct EntryRow: View {
             .accessibilityLabel(L("Markierung") + ", " + MeetingMarkdown.timestamp(entry.offset))
         case .image(let name):
             line(alignment: .top) {
-                glyph("photo", L("Bild")).padding(.top, 2)
+                kind("photo", L("Bild"))
             } content: {
                 Thumbnail(url: folder?.appendingPathComponent(MeetingFile.imageFolder).appendingPathComponent(name))
             }
         }
     }
 
+    private var name: String { info.speakerName(of: entry) }
+
+    /// Dasselbe wie im Menü am Namen, nur für diesen Absatz – für VoiceOver, das keine Maus über Zeilen führt.
+    @ViewBuilder private func assignments(_ edit: @escaping PeopleEdit) -> some View {
+        ForEach(info.distinctPeople.filter { $0.id != entry.person }) { person in
+            Button(L("Zuordnen: %@", person.label)) { edit(.assign([entry.id], to: person.id)) }
+        }
+        if info.distinctPeople.contains(where: { $0.id == entry.person }) {
+            Button(L("Zuordnen: %@", info.othersLabel)) { edit(.assign([entry.id], to: nil)) }
+        }
+        Button(L("Zuordnen: %@", L("Neue Person"))) { edit(.assignToNewPerson([entry.id])) }
+    }
+
     private var time: some View {
         Text(MeetingMarkdown.timestamp(entry.offset))
-            .font(.system(size: 12, weight: .medium).monospacedDigit())
-            .foregroundStyle(.secondary)
+            .font(.time)
+            .foregroundStyle(Theme.quiet)
             .frame(width: timeWidth, alignment: .leading)
     }
 
     private func line<Label: View, Content: View>(alignment: VerticalAlignment = .firstTextBaseline,
                                                   @ViewBuilder label: () -> Label,
                                                   @ViewBuilder content: () -> Content) -> some View {
-        HStack(alignment: alignment, spacing: 12) {
+        HStack(alignment: alignment, spacing: 14) {
             time
             label().frame(width: labelWidth, alignment: .leading)
             content().frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func glyph(_ symbol: String, _ name: String) -> some View {
-        Image(systemName: symbol)
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .accessibilityLabel(name)
+    private func kind(_ symbol: String, _ name: String) -> some View {
+        HStack(spacing: 0) {
+            Image(systemName: symbol).font(.system(size: 11, weight: .medium)).frame(width: Self.iconWidth, alignment: .leading)
+                .accessibilityHidden(true)
+            Text(name).font(.system(size: 12.5)).lineLimit(1)
+        }
+        .foregroundStyle(Theme.quiet)
     }
 
-    @ViewBuilder private func paragraph(_ text: String, weight: Font.Weight = .regular) -> some View {
-        let label = Text(text).font(.system(size: 13.5, weight: weight)).lineSpacing(3)
+    @ViewBuilder private func paragraph(_ text: String, font: Font, lineSpacing: CGFloat) -> some View {
+        let label = Text(text).font(font).foregroundStyle(Theme.ink).lineSpacing(lineSpacing)
         if readOnly { label.textSelection(.enabled) } else { label }
     }
 }
@@ -157,7 +212,7 @@ private struct Thumbnail: View {
                 } else {
                     Rectangle().fill(Theme.well)
                         .frame(width: 160, height: 100)
-                        .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                        .overlay(Image(systemName: "photo").foregroundStyle(Theme.quiet))
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
