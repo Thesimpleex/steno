@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/Thesimpleex/steno/releases/latest/download/Steno.dmg"><b>Download for Mac</b></a> ·
-  <a href="https://www.majores.store/">Website</a> · <a href="#features">Features</a> ·
+  <a href="https://www.majores.store/steno/">Website</a> · <a href="#features">Features</a> ·
   <a href="#privacy">Privacy</a> · <a href="#build-from-source">Build</a> · <a href="#deutsch">Deutsch</a>
 </p>
 
@@ -127,7 +127,7 @@ You need a Mac with Apple silicon (M1 or later), macOS 14.2 or later and 1.5 GB 
 Large v3 Turbo, about 4 GB for the largest model).
 
 1. Download [`Steno.dmg`](https://github.com/Thesimpleex/steno/releases/latest/download/Steno.dmg) from the
-   [latest release](../../releases/latest) or from the [website](https://www.majores.store/), open it and drag Steno
+   [latest release](../../releases/latest) or from the [website](https://www.majores.store/steno/), open it and drag Steno
    to Applications. Or with [Homebrew](https://brew.sh): `brew install --cask thesimpleex/tap/steno`
 2. Open Steno in your Applications folder. macOS blocks the first launch: Steno has no paid Apple Developer ID, so Apple hasn't checked it, and macOS
    leaves the decision to you. These four steps let it through:
@@ -298,7 +298,7 @@ steht dort, wo dein Cursor ist. Das Sprachmodell (NVIDIA Parakeet oder OpenAI Wh
 - Die App gibt es auf Deutsch, Englisch und Französisch. Diktieren lässt sich auf Deutsch, Schweizerdeutsch,
   Englisch, Französisch, Italienisch und Spanisch.
 
-**Installieren:** [`Steno.dmg`](https://www.majores.store/de/) von der Webseite oder aus den
+**Installieren:** [`Steno.dmg`](https://www.majores.store/steno/de/) von der Webseite oder aus den
 [Releases](../../releases/latest) laden, Steno in „Programme“ ziehen, öffnen – oder per Homebrew:
 `brew install --cask thesimpleex/tap/steno`.
 
